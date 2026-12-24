@@ -16,7 +16,7 @@ X=${CROSS:-aarch64-linux-gnu-}
 mkdir -p "$OUT/inc"; rm -f "$OUT"/*.o "$OUT"/*.log
 ln -sfn "$NKSA" "$OUT/inc/nktest"			# the tests include <nktest/...>
 
-ARCH="-mabi=ilp32 -march=armv8.2-a -mno-outline-atomics"
+ARCH="-mabi=ilp32 -march=${A64_ARCH:-armv8.2-a} -mno-outline-atomics"
 CFLAGS="$ARCH -ffreestanding -fno-pic -fno-stack-protector -nostdinc -mgeneral-regs-only -fno-exceptions -fno-rtti -O2 -Wall -Wno-unused"
 # EKA2 TUs: the census flags (-fpermissive: operator new(TUint) vs ILP32 size_t unsigned long)
 EKXX="${X}g++-14 $CFLAGS -std=gnu++03 -fno-lifetime-dse -fno-strict-aliasing -fno-delete-null-pointer-checks -fpermissive -Wno-invalid-offsetof"
@@ -82,7 +82,7 @@ $AS "$NK64/a64_ctxsw.S" -o "$OUT/a64_ctxsw.o"
 $AS $BOOT_DEFS "$K64/boot.S" -o "$OUT/boot.o"
 $AS "$NK64/vectors.S" -o "$OUT/vectors.o"
 [ -n "$FONT" ] && python3 "$HERE/tools/mkfont.py" "$OUT/inc/font.h" >/dev/null
-$PLAIN -I "$OUT/inc" -c "$VDIR/$BOARD_SRC" -o "$OUT/board.o"
+$PLAIN -I "$OUT/inc" ${BOARD_DEFS:-} -c "$VDIR/$BOARD_SRC" -o "$OUT/board.o"
 $PLAIN -c "$BSP/common/specific/boot_common.cpp" -o "$OUT/boot_common.o"
 $PLAIN -c "$NK64/gicv3.cpp" -o "$OUT/gicv3.o"
 $PLAIN -c "$BSP/common/specific/console_io.cpp" -o "$OUT/console_io.o"

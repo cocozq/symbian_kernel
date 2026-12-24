@@ -7,6 +7,7 @@ Addresses match the working ztOS boot.img for bonito.
 """
 
 import hashlib
+import os
 import struct
 import sys
 from pathlib import Path
@@ -18,6 +19,16 @@ def pad(b: bytes) -> bytes:
     return b + b"\0" * (-len(b) % PAGE)
 
 
+def _u32_env(name: str, default: int) -> int:
+    v = os.environ.get(name)
+    if not v:
+        return default
+    n = int(v, 0)
+    if not 0 <= n < (1 << 32):
+        raise SystemExit(f"{name} out of u32 range: {v}")
+    return n
+
+
 def mkboot(kernel: bytes, ramdisk: bytes = b"") -> bytes:
     sha = hashlib.sha1()
     for part in (
@@ -27,20 +38,22 @@ def mkboot(kernel: bytes, ramdisk: bytes = b"") -> bytes:
     ):  # kernel, ramdisk, second, as mkbootimg hashes them
         sha.update(part)
         sha.update(struct.pack("<I", len(part)))
+    # Defaults are bonito's; KEY2 ABL custom images use second_addr=0 when second_size=0 (MKBOOT_SECOND_ADDR=0).
+    cmdline = os.environ.get("MKBOOT_CMDLINE", "").encode()[:511]
     hdr = b"ANDROID!" + struct.pack(
         "<10I16s512s32s1024s",
         len(kernel),
-        0x8000,  # kernel size, addr
+        _u32_env("MKBOOT_KERNEL_ADDR", 0x8000),  # kernel size, addr
         len(ramdisk),
-        0x1000000,  # ramdisk size, addr
+        _u32_env("MKBOOT_RAMDISK_ADDR", 0x1000000),  # ramdisk size, addr
         0,
-        0xF00000,  # second size, addr
-        0x100,
+        _u32_env("MKBOOT_SECOND_ADDR", 0xF00000),  # second size, addr
+        _u32_env("MKBOOT_TAGS_ADDR", 0x100),
         PAGE,
         0,
         0,  # tags addr, page size, header version, os version
         b"",
-        b"",
+        cmdline,
         sha.digest(),
         b"",  # name, cmdline, id, extra cmdline
     )

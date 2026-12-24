@@ -127,7 +127,9 @@ A64_ApEntry:
 	tlbi	vmalle1
 	dsb	nsh
 	isb
-	msr	pan, #0
+#ifndef A64_NO_PAN
+	msr	pan, #0				// ARMv8.1 PAN (SDM660 Kryo 260 lacks it: -DA64_NO_PAN via BOOT_DEFS)
+#endif
 	msr	sctlr_el1, x4
 	mov	x8, #(3 << 20)			// CPACR_EL1.FPEN: FP/SIMD for AArch32 EL0, as on the boot CPU (a64boot.cpp)
 	msr	cpacr_el1, x8

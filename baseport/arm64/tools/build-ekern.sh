@@ -28,7 +28,7 @@ grep -q "^=== ekern census .*: [0-9]* OK, 0 FAIL ===" "$OUT/census.log" || { ech
 ! grep -qE "^FAIL|^PATCH NOT APPLIED|^ld -r FAILED" "$OUT/census.log" || exit 1
 
 # 2. boot stub, bootstrap, variant, board: kernel-side TUs take the census flags
-ARCH="-mabi=ilp32 -march=armv8.2-a -mno-outline-atomics"
+ARCH="-mabi=ilp32 -march=${A64_ARCH:-armv8.2-a} -mno-outline-atomics"	# A64_ARCH from variant.conf (SDM660 is ARMv8.0-A)
 CFLAGS="$ARCH -ffreestanding -fno-pic -fno-stack-protector -nostdinc -mgeneral-regs-only -fno-exceptions -fno-rtti -O2"
 EKXX="${X}g++-14 $CFLAGS -std=gnu++03 -fno-lifetime-dse -fno-strict-aliasing -fno-delete-null-pointer-checks -fpermissive -w"
 DEFS="-D__GCC32__ -D__EPOC32__ -D__SYMBIAN32__ -D__KERNEL_MODE__ -D__IN_KERNEL__ -D_UNICODE -D__SMP__ \
@@ -69,7 +69,7 @@ $EKXX $DEFS $INCS $MED $PRE -DInitExtension=InitExtension_medrofs -DKernelModule
 $EKXX $DEFS $INCS $MED $PRE -DInitExtension=InitExtension_medverity -DKernelModuleEntry=KernelModuleEntry_medverity \
 	-DCreatePhysicalDevice=CreatePhysicalDevice_medverity -I "$EKA/include/kernel" \
 	-c "$BSP/common/specific/a64_medverity.cpp" -o "$I/a64_medverity.o"
-$AS -march=armv8.2-a+sha2 "$BSP/common/specific/a64_sha256.S" -o "$I/a64_sha256.o"	# FS5a: the CPU's SHA-256
+$AS -march=${A64_ASM_ARCH:-armv8.2-a+sha2} "$BSP/common/specific/a64_sha256.S" -o "$I/a64_sha256.o"	# FS5a: CPU SHA-256 (run only if ISAR0 says so)
 $EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/a64_blk.cpp" -o "$I/a64_blk.o"
 $EKXX $DEFS $INCS $MED $PRE -c "$BSP/common/specific/a64_media.cpp" -o "$I/a64_media.o"
 $EKXX $DEFS $INCS $PRE -c "$BSP/common/specific/a64_display.cpp" -o "$I/a64_display.o"
@@ -123,7 +123,7 @@ fi
 [ -n "$FONT" ] && python3 "$HERE/tools/mkfont.py" "$I/font.h" >/dev/null
 # dev mode: the kernel log on screen (Pixel), by default in test images (AUTOFASTBOOT), off in an install image
 CONSOLE=${CONSOLE:-$([ -n "${AUTOFASTBOOT:-}" ] && echo 1 || echo 0)}
-$PLAIN -I "$I" -DA64_CONSOLE="$CONSOLE" -c "$VDIR/$BOARD_SRC" -o "$I/board.o"
+$PLAIN -I "$I" -DA64_CONSOLE="$CONSOLE" ${BOARD_DEFS:-} -c "$VDIR/$BOARD_SRC" -o "$I/board.o"
 $PLAIN -c "$NK64/gicv3.cpp" -o "$I/gicv3.o"
 $PLAIN -c "$BSP/common/specific/console_io.cpp" -o "$I/console_io.o"
 # the boot stub may reach the ROM only by address, never by a call

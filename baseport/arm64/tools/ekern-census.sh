@@ -29,7 +29,7 @@ chmod +x "$SHIM/cpp"
 	-e "$KINC/kernel/exec_enum.h" -u "$KINC/kernel/exec_user.h" -k "$KINC/kernel/exec_kernel.h" ) >"$OUT/genexec.log" 2>&1 \
 	|| { echo "genexec.pl FAILED:"; tail -5 "$OUT/genexec.log"; }
 
-CXX="${X}g++-14 -mabi=ilp32 -march=armv8.2-a -mno-outline-atomics -ffreestanding -fno-pic -fno-stack-protector -nostdinc \
+CXX="${X}g++-14 -mabi=ilp32 -march=${A64_ARCH:-armv8.2-a} -mno-outline-atomics -ffreestanding -fno-pic -fno-stack-protector -nostdinc \
      -mgeneral-regs-only -std=gnu++03 -fno-exceptions -fno-rtti -fno-lifetime-dse -fno-strict-aliasing \
      -fno-delete-null-pointer-checks -fpermissive -w -O2"
 # __CPU_ARMV7: ARMv8's cache maintenance is the v7 model (PoU/PoC by VA, set/way); cache_maintenance.h picks its

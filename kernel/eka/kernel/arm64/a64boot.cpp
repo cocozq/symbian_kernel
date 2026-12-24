@@ -633,12 +633,17 @@ extern "C" void A64_BootMain(TUint64 aDtb)
 	const TUint64 tcr = 32 | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);	// T0SZ 32, WBWA ISH walks, 4K, EPD1, IPS 4 GB
 	TUint64 sctlr;
 	__asm__ __volatile__("mrs %0, sctlr_el1" : "=r"(sctlr));
-	sctlr |= (1u << 0) | (1u << 2) | (1u << 12) | (1u << 23);	// M, C, I; SPAN: exceptions leave PSTATE.PAN alone
+	sctlr |= (1u << 0) | (1u << 2) | (1u << 12);				// M, C, I
+#ifndef A64_NO_PAN
+	sctlr |= (1u << 23);										// SPAN: exceptions leave PSTATE.PAN alone (ARMv8.1 PAN)
+#endif
 	sctlr |= (1u << 5);											// CP15BEN: AArch32 EL0 may use the ARMv6 CP15 barriers
 	sctlr &= ~(TUint64)((1u << 1) | (1u << 19) | (1u << 25));	// no alignment checks, no WXN, little-endian EL1
 	sctlr &= ~(TUint64)((1u << 7) | (1u << 8));					// ITD, SED: AArch32 EL0 keeps IT and SETEND
 	__asm__ __volatile__(
-		"msr	pan, #0\n\t"
+#ifndef A64_NO_PAN
+		"msr	pan, #0\n\t"									// ARMv8.1 PAN (Kryo 260 lacks it)
+#endif
 		"msr	mair_el1, %0\n\t"
 		"msr	tcr_el1, %1\n\t"
 		"msr	ttbr0_el1, %2\n\t"				// OS ASID 0's root, ASID field 0
