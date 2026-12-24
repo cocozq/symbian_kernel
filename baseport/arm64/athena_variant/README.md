@@ -58,6 +58,29 @@ MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm \
 后续上 UI 前必须在 `build-userrom.sh` 的 ROFS 拆分里裁剪集合（例如去掉约 58 MB 的浏览器引擎及非必需大文件，把 ROFS
 压到约 < 50 MB），或者走方案 6 的 SD 卡 ROFS 路线（先通过 S0/S1 只读测试）。
 
+## P2 单核 nkernsa 上机前静态审查结论（2026-12-25，通过）
+
+- **装载地址**：`KERNEL_BASE=0x80080000` 与 `mkboot.py` 封装下 ABL 解压装载位置一致（P1 探针已验证同封装在 `0x1610` 正常起跳）。
+  若地址不符，`boot.S` 的 `load_mismatch` 会涂**品红 `0xffff00ff`** 停机（可一眼区分，不会乱写内存）。
+- **入口 EL**：`boot.S` 同时处理 EL1 直启与 EL2 入口（EL2 配置 `hcr_el2.RW`/`cnthctl_el2`/`cptr_el2` 后 `eret` 到 EL1h）。
+- **MMU 映射与栈/堆**（`nkernsa` 恒等映射，`A64_IoWindow=0`）：
+  - GIC `0x17a00000` 2 MB 映射为 MAIR[0]=Device-nGnRnE（`mair_el1=0x44FF00`），PPI/SPI 访问落在该区间；
+  - RAM 只映射 `0x80000000..0x85600000`（WB + inner shareable，块描述符 bit0=1、bit1=0、AF 置位，代码区可执行），覆盖内核 `.text/.bss`、启动栈（16 KB）及 `0x84000000` 的 16 MB 测试堆，在 `0x85600000` modem/wlan carve-out 之前停止；
+  - splash `0x9d400000` 映射 16 MB Normal NC（MAIR[2]=`0x44`），与字体控制台 `KFb` 一致；
+  - 不读取 DTB 内容（只打印 x0 地址值），因此 DTB 落在低地址未映射页也不会解引用故障；`brk #0x1234` 向量自测在 MMU 开启前执行，`A64_ExceptionDispatch` 对 `esr` EC=`0x3C`、imm=`0x1234` 递增 ELR 4 正常返回。
+- **GIC / Timer / PSCI**：`Gicv3_InitCpu` 从 `A64_Io(0x17b00000)` 按 `0x20000` 步长扫描 `GICR_TYPER[63:32]` 匹配 `A64_Mpidr()` 打包值
+  （`Aff3:Aff2:Aff1:Aff0`，与 TYPER[63:32] 布局一致），并处理 `Last` 位防越界；开启 `GICR_WAKER` 唤醒、SGI 0–7（优先级 `0x80`）
+  与 PPI `19`（优先级 `0xA0`）、`ICC_SRE_EL1.SRE`、`ICC_PMR_EL1=0xFF`、`ICC_IGRPEN1_EL1=1`。定时器用 CNTV（`cntv_cval_el0`/`cntv_ctl_el0`）；
+  `Hw_Init3` 自带 20 ms 滴答自检（屏幕打印 `tick ok: N ticks in 20 ms` 或 `NO TICKS`）。PSCI 走 `A64_PsciSmc=1`（`smc #0`）。
+- **单核限制确实生效**：`Hw_InitAPs()` 不查 `A64_CpuCount()`，而是对 `cpu=1..KMaxCpus` 直接调 PSCI `CPU_ON(A64_CpuMpidr(cpu))`；
+  `ATHENA_CPU_LIMIT=1` 使 `A64_CpuMpidr(1)=0x200`（不存在的 cluster 2），ATF 回 `-2` 后循环立即退出并打印 `PSCI CPU_ON(1) = -2: 1 CPU(s)`，`NumberOfCpus()` 保持 1。
+- **测试集选择**：避开硬编码多核配对（`DoRWTest(..., 0, 1)`）的 `skm`/`skmgrp`/`skmpar`，冒烟组用
+  `NKSA_MAIN=select NKSA_TESTS="sem ipi basic dfcquick"`（`sem`/`basic`/`dfcquick` 均按 `NumberOfCpus()` 循环，`ipi` 的 CPU 掩码在 1 核时为 `1`）。
+- **收尾与恢复**：`A64_HoldResults=1`，`__finish()` 汇总后 `wfi` 常驻屏幕（顶行状态栏显示 `秒数 lines 总数 FAIL 数 | 当前测试`），
+  无看门狗写操作。看完屏幕后手动长按电源 12–15s 回 LineageOS；随后用 k2fb R2 把 `recovery.img` 备份写回并 `fastboot reboot`。
+- **已验证冒烟镜像**：`ATHENA_CPU_LIMIT=1 NKSA_MAIN=select NKSA_TESTS="sem ipi basic dfcquick"` 构建的 `boot.img` 大小 446,464 B，
+  代码段 LSE/PAN 为 0，SHA-256 `bf06ad76aa2cc14b9ba1c74145527425168207ed2a42029f4bb7f8ed768f1ff6`（副本存于 `private/athena/p2-images/`）。
+
 ## 启动方式（重要）
 
 KEY2 原厂 ABL **不支持 `fastboot boot`**。P1/P2 镜像进入真机的可行路径见 `probes/README.md` 与
