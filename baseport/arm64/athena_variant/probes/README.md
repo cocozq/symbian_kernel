@@ -41,9 +41,10 @@ gzip `Image` 头 `ARMd`/`text_offset=0x80000`/`image_size`、追加未压缩 DTB
 
 ## 上真机规则（严格遵守 §2.2）
 
-1. 原厂 ABL **没有 `fastboot boot`**（静态核对命令表；`0x7e558..` 是 authboot 权限表而非处理函数表）。
-   首次进入 bootloader 后仍只做只读 `getvar`，并以 `probe-a64-reset.img` 试一次非写入 `fastboot boot`（预期
-   `FAILunknown command`）。**禁止因为 `fastboot boot` 失败就去刷 `boot` 或切槽。**
+1. 原厂 ABL **没有 `fastboot boot`**（静态核对 + **2026-12-25 本机实测**：下载 `OKAY` 后返回
+   `FAILED (remote: unknown command)`，零写入）。本机实测 `getvar`：`product=bbf100cnchina`、
+   `max-download-size=536870912`、`unlocked=no`、`secure=yes`（与 `devinfo[0x90]=1` 不同，原生 `flash` 可能被拒）。
+   **禁止因为 `fastboot boot` 失败就去刷 `boot` 或切槽。**
 2. 可选非 `boot` 路径（都需用户明确确认并联网/USB 稳定）：
    - **路径 R1（原厂恢复入口，无解锁 exploit）**：把 `probe-a64-reset.img` 写入 `recovery`
      （`fastboot flash recovery probe-a64-reset.img` 或 root 下 `dd`，`recovery` 实际容量 67,104,768 B），
@@ -56,3 +57,22 @@ gzip `Image` 头 `ARMd`/`text_offset=0x80000`/`image_size`、追加未压缩 DTB
    试验完成后，用 `private/athena/p0/backup/recovery.img`（SHA-256 `3b6e9e03...8176`）写回 `recovery` 恢复原恢复模式。
    建议顺序：`probe-a64.img`（人工看绿屏/MPIDR 后手动长按电源）或 `probe-a64-reset.img`（10 秒自动回系统）→
    `probe-el0.img`（蓝屏验证 32 位 EL0）。若 10 秒自动复位版本不稳定，优先用非 reset 版本配合肉眼确认。
+
+## 真机验证记录（2026-12-25，本机 KEY2 已通过 P1）
+
+1. **零写入探测**：`adb reboot bootloader` 进原厂 ABL，`fastboot boot probe-a64-reset.img` 下载 `OKAY` 后返回
+   `FAILED (remote: unknown command)`，零写入。实测 `getvar product` = `bbf100cnchina`，`unlocked=no`、`secure=yes`，
+   `max-download-size=536870912`；k2fb stage1 显示 `Insecure: false`、固件 `ACQ160`、硬件 `bbf100 cn/china`。
+2. **`probe-a64-reset.img`（路径 R2）**：
+   - 在本地工作目录（含 `k2fb.exe`、其自带 `fastboot.exe`、`160`、`575`）依次执行：
+     `k2fb`（退出码 `ver=160`）→ `fastboot reboot-bootloader` → 等 8s → `k2fb 160` →
+     `fastboot -s <serial> flash recovery probe-a64-reset.img`（`OKAY`）→ `fastboot -s <serial> oem get-flash-status`。
+   - `oem get-flash-status` 报 `status read failed (Too many links)` 属正常（跳转到 `0x1610` 时 USB 断开）。
+   - **结果**：用户肉眼确认绿/青屏画面并自动重启；约 35–40 秒后 ADB 回来，随后 `sys.boot_completed=1`，正常进入原 `boot` 分区的 LineageOS。
+3. **`probe-el0.img`（路径 R2）**：
+   - 同样流程刷 `probe-el0.img` 到 `recovery` 并触发。触发后 10s 手机不在 ADB/fastboot（裸机自旋，无 USB）。
+   - **结果**：用户确认全屏**纯蓝**——32 位 AArch32 EL0 代码成功执行并涂满 `0x6b9400` 字节屏幕，无异常。
+   - 蓝屏为死循环自旋（`b .`），需**长按电源 12–15s** 强制关机/重启（若彻底断电关机，再短按一下电源开机）；手动重启后正常回到 LineageOS ADB（`athena`）。
+4. **收尾恢复**：两个 P1 探针验证后，再次走 k2fb R2 将 `private/athena/p0/backup/recovery.img`（67,104,768 B，SHA-256
+   `3b6e9e03d941098f9bff4c51a497ce32be0324a69ffbb40934188e6286048176`）`flash recovery` 写回（**不运行 `get-flash-status`**，
+   改用 `fastboot reboot` 回正常 `boot`）。手机 40 秒内重启完成并 `sys.boot_completed=1`。`boot` 分区全程未写。
