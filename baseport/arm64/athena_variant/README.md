@@ -7,7 +7,7 @@ Qualcomm SDM660 (Kryo 260, **ARMv8.0-A without PAN or LSE**), GICv3, PSCI `smc`,
 
 - `specific/athena.cpp`：GICD `0x17a00000` / GICR `0x17b00000`、定时器 INTID 19、PSCI SMC、CPU MPIDR 表
   `{0x0..0x3, 0x100..0x103}`（超出 `ATHENA_CPU_LIMIT` 返回不存在的 cluster 2 `0x200`，由 `A64_CpuCount()` 的
-  `AFFINITY_INFO` 探测自然截断核数）；1080×1620、**stride 4352** 的字体控制台；`nkernsa` 2 MB 块恒等映射
+  `AFFINITY_INFO` 探测自然截断核数）；1080×1620、**stride 4320 B**（1080 px×4，无填充；由几何校准探针实测 ABL splash 扫描行距）的字体控制台；`nkernsa` 2 MB 块恒等映射
   （RAM 只映射 `0x80000000..0x85600000`，在 modem/wlan carve-out 之前停止；splash fb 16 MB Normal NC）。
 - `A64_Restart()` 使用 PSCI `SYSTEM_RESET` (`0x84000009`)，不写任何启动原因/槽位，重启后回到正常 `boot` 分区。
   崩溃路径保留弱默认 `wfi`（把故障文字留在屏幕上供人工读取）。
@@ -80,6 +80,19 @@ MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm \
   无看门狗写操作。看完屏幕后手动长按电源 12–15s 回 LineageOS；随后用 k2fb R2 把 `recovery.img` 备份写回并 `fastboot reboot`。
 - **已验证冒烟镜像**：`ATHENA_CPU_LIMIT=1 NKSA_MAIN=select NKSA_TESTS="sem ipi basic dfcquick"` 构建的 `boot.img` 大小 446,464 B，
   代码段 LSE/PAN 为 0，SHA-256 `bf06ad76aa2cc14b9ba1c74145527425168207ed2a42029f4bb7f8ed768f1ff6`（副本存于 `private/athena/p2-images/`）。
+
+## 显示几何真机标定（2026-12-25，修正 stride 4352 → 4320）
+
+- **现象**：首版 stride 4352 的 `nkernsa` 经加固 k2fb 真正执行后，屏幕蓝条位置/颜色正确但文字呈斜向梳状花屏。
+- **标定方法**：临时裸探针向 `[0x9d400000, +0x6b9400)` 写入全屏循环 8 色带（每条 `0x22000` B）+ 8 条按 4352 行距画的白色细竖条
+  + 4 个不同高度的彩色方块，保持 120 s 后 PSCI `SYSTEM_RESET` 回 LineageOS，拍摄屏幕做透视校正分析。
+- **结论**：像素格式 `0xAARRGGBB`（32 bpp）与基址 `0x9d400000` 正确；ABL `DisplayDxe` 的持续开屏扫描行距为 **4320 B（1080 px×4）**，
+  不是 Linux fb0 对其自身表面报告的 4352 B。实测按 4352 写入的竖直元素斜率 `dX/dY = +8.00 px/行`（恰为 `(4352-4320)/4`），
+  8 色带周期 `0x110000/4320 = 257.93` 行，4 个方块的斜移带位置全部吻合。
+- **修改**：`A64_FbStride`/`KFbStride` 改为 `4320`，同步 `athena_display_hw.cpp`；P1 `probes/` 默认 `FB_STRIDE=4320`，
+  并修复 `a64.S` MPIDR 方块偏移把字节行距又乘 4 的单位 bug（现方格为第 8 行、X=`16+i*24` px，QEMU 像素测试含边界断言通过）。
+- **构建配置不变的安全要点**：k2fb 有概率因未失效的 L1 I-cache 未命中 `0x1aa8` 补丁（此时 ABL 走 Mission Mode 直接启动 LOS，
+  不会执行我们的镜像），自动重试即可；探针/测试镜像未命中不会执行。上机后务必核对 `blog` 或启动计时/uptime 确认真的跑进了镜像。
 
 ## 启动方式（重要）
 

@@ -37,7 +37,7 @@ code:
 	movk	x1, #((FB_BASE >> 16) & 0xffff), lsl #16
 	movz	w2, #0xff00
 	movk	w2, #0xff00, lsl #16		// 0xff00ff00 green
-	movz	x3, #FB_STRIDE		// one line in bytes (4352, multiple of 4)
+	movz	x3, #FB_STRIDE		// one line in bytes (4320, multiple of 4 and < 65536)
 1:	str	w2, [x1], #4
 	subs	x3, x3, #4
 	b.ne	1b

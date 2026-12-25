@@ -1,13 +1,14 @@
 // Continuous-splash framebuffer of this KEY2 (athena, Synaptics panel):
 // runtime DTB /reserved-memory/splash_region@9d400000 (reg 0x9d400000, size 0x2300000 = 35 MiB),
-// fb0 stride = 4352 B (1080 px row padded to 4352), 32 bpp a8r8g8b8, physical panel 1080x1620 (virtual 1080x3240).
+// ABL splash scanout pitch = 4320 B (1080 px x 4 B, unpadded; measured on device by geometry calibration probe),
+// 32 bpp a8r8g8b8 word, physical panel 1080x1620. Linux fb0's own surface has line_length 4352 and is separate.
 #ifndef ATHENA_FB_H
 #define ATHENA_FB_H
 #ifndef FB_BASE
 #define FB_BASE   0x9d400000
 #endif
 #ifndef FB_STRIDE
-#define FB_STRIDE 4352
+#define FB_STRIDE 4320
 #endif
 #ifndef FB_W
 #define FB_W      1080
@@ -19,7 +20,7 @@
 #define FB_REGION_BYTES 0x2300000
 #endif
 #ifndef FB_BYTES
-#define FB_BYTES  (FB_STRIDE * FB_H)	/* 7,050,240 B = 0x6b9400: exactly one visible frame, well inside the 35 MB region */
+#define FB_BYTES  (FB_STRIDE * FB_H)	/* 6,998,400 B = 0x6ac800: one visible frame at stride 4320, inside the 35 MiB region */
 #endif
 #define COLOR_A64  0xff00ff00		/* green: AArch64 code running, entered at EL1 */
 #define COLOR_EL2  0xff00ffff		/* cyan:  AArch64 code running, entered at EL2 */

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // athena_display_hw.cpp -- KEY2 P2 bring-up display hook (NeoDisplay LDD's neo_display_hw.h): no DPU/DSI driver yet.
-// ABL's continuous-splash pipeline is already scanning cont_splash_mem @ 0x9d400000 (1080x1620, stride 4352, XR24).
+// ABL's continuous-splash pipeline is already scanning cont_splash_mem @ 0x9d400000 (1080x1620, stride 4320 B, XR24).
 // a64_display.cpp maps A64_FbPhys (0x9d400000) into TheFbChunk, so:
 //  - Present() copies a damage rect from the LDD buffer into that framebuffer and cleans CPU cache to PoC (MDSS on
 //    SDM660 is not guaranteed to snoop CPU cache);

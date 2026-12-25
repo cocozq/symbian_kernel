@@ -6,7 +6,8 @@
 //   CPUs: MPIDR Aff0/Aff1: cluster0 = 0x000..0x003, cluster1 = 0x100..0x103. A64_Mpidr() packs Aff3:Aff2:Aff1:Aff0
 //         in 32 bits, which matches GICR_TYPER[63:32] and GICD_IROUTER's Aff1:Aff0 fields.
 //   Splash framebuffer: cont_splash_mem @ 0x9d400000 (reserved 0x2300000 = 35 MB, excluded from RAM banks by both
-//         /reserved-memory and A64_IoRegions); fb0 stride 4352 B, physical panel 1080x1620 (virtual 1080x3240).
+//         /reserved-memory and A64_IoRegions); ABL DisplayDxe scanout pitch 4320 B (1080 px x 4 B, unpadded),
+//         physical panel 1080x1620. (Linux fb0 later reports line_length 4352 for its own fbdev surface, not ABL's.)
 // No UART driver (UARTDM 0x0c170000 is not PL011): the console draws into the splash framebuffer via A64_Io().
 // Storage: no block driver in variant_drivers() -> weak A64BlkDev_Init -> RAM C: (Media.IRam) only.
 #include "board.h"
@@ -46,18 +47,18 @@ unsigned int A64_CpuMpidr(int aCpu)
 // low-4GB / non-RAM address space; only the framebuffer carve-out lies in RAM and is DTB reserved anyway.
 const SA64IoRegion A64_IoRegions[] = {
 	{ 0x17a00000, 0x00200000, 1 },		// GICv3 distributor + redistributors (0x17a00000..0x17c00000)
-	{ 0x9d400000, 0x01000000, 2 },		// splash framebuffer: first 16 MB of cont_splash (covers 2 x 4352 x 3240 B = 14.1 MB)
+	{ 0x9d400000, 0x01000000, 2 },		// splash framebuffer: first 16 MB of cont_splash (one 4320 x 1620 B frame = 0x6ac800 B)
 	{ 0x17817000, 0x00001000, 1 },		// APSS watchdog (mapped for read-only identification; not armed here)
 };
 const int A64_IoRegionCount = sizeof(A64_IoRegions) / sizeof(A64_IoRegions[0]);
 
 const unsigned long A64_FbPhys = 0x9d400000;
-const int A64_FbWidth = 1080, A64_FbHeight = 1620, A64_FbStride = 4352;
+const int A64_FbWidth = 1080, A64_FbHeight = 1620, A64_FbStride = 4320;	// measured ABL splash scanout pitch (calibration probe)
 }
 
 /* --- framebuffer text console (same proven pattern as oneplus_fajita.cpp) ------------------------------------ */
 #define KFb A64_Io(0x9d400000)
-static const int KFbW = 1080, KFbH = 1620, KFbStride = 4352;
+static const int KFbW = 1080, KFbH = 1620, KFbStride = 4320;
 static const int KCols = KFbW / FONT_W, KRows = KFbH / FONT_H;
 static const int KPinRows = 8;		// rows 1..8: pinned failure lines; console scrolls below them
 static int gCol, gRow;

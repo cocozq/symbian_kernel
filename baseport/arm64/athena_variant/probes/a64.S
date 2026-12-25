@@ -70,13 +70,13 @@ sq_loop:
 	csel	w23, w24, w23, ne
 
 	lsl	x27, x22, #4			// idx * 16
-	lsl	x28, x22, #3			// idx * 8 -> idx * 24 in x27
+	lsl	x28, x22, #3			// idx * 8 -> idx * 24 px spacing
 	add	x27, x27, x28
-	movz	x26, #(8 * FB_STRIDE + 16)	// 8 rows down, 16 px right (34832 < 65536)
-	add	x26, x26, x27			// pixel offset of square top-left
-	lsl	x26, x26, #2			// * 4 bytes per pixel
+	lsl	x27, x27, #2			// horizontal byte offset = idx * 24 px * 4 B
+	movz	x26, #(8 * FB_STRIDE + 64)	// row 8 in bytes + x=16 px * 4 B (34624 < 65536 at stride 4320)
+	add	x26, x26, x27			// byte offset of square top-left
 	add	x26, x19, x26			// byte address
-	movz	w28, #(FB_STRIDE * 4)		// row pitch in bytes (17408 < 65536)
+	movz	w28, #FB_STRIDE			// row pitch in bytes (4320 < 65536)
 	movz	x30, #16			// 16 rows
 sq_row:
 	mov	x14, x26

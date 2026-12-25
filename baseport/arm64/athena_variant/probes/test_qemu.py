@@ -22,7 +22,7 @@ GCC64 = "aarch64-linux-gnu-gcc-14"
 LD64 = "aarch64-linux-gnu-ld"
 OBJCOPY64 = "aarch64-linux-gnu-objcopy"
 FB_BASE = 0x41000000
-FB_STRIDE = 4352
+FB_STRIDE = 4320
 FB_BYTES = FB_STRIDE * 1620
 
 
@@ -129,8 +129,12 @@ def main() -> None:
     assert word(fb, FB_STRIDE * 100) == 0xFF00FF00, f"EL1 row100 expected green, got {word(fb, FB_STRIDE*100):#x}"
     assert word(fb, FB_BYTES - 4) == 0xFF00FF00, f"EL1 last pixel expected green, got {word(fb, FB_BYTES-4):#x}"
     # Square 0 (bit 0 of boot CPU MPIDR on QEMU -smp 2 is 0 -> slate 0xff202040): pixel (16,8), center (20,12)
-    sq0_center = (12 * FB_STRIDE + 20) * 4
+    sq0_center = 12 * FB_STRIDE + 20 * 4
     assert word(fb, sq0_center) == 0xFF202040, f"square0 expected slate (bit0=0), got {word(fb, sq0_center):#x}"
+    sq0_top_left = 8 * FB_STRIDE + 16 * 4
+    assert word(fb, sq0_top_left) == 0xFF202040, f"square0 top-left (16,8) expected slate, got {word(fb, sq0_top_left):#x}"
+    sq0_outside = 8 * FB_STRIDE + 15 * 4
+    assert word(fb, sq0_outside) == 0xFF00FF00, f"pixel left of square0 (15,8) expected green, got {word(fb, sq0_outside):#x}"
 
     # Case 2: virtualization=on boots at EL2 -> cyan (COLOR_EL2 = 0xff00ffff)
     dump2 = OUT / "fb-el2.bin"
