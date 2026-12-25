@@ -27,7 +27,11 @@ void Gicv3_InitDist(unsigned long aGicd)
 		REG32(aGicd + GICD_ICENABLER + i / 8) = ~0u;	// SPIs off until a driver binds one
 		REG32(aGicd + GICD_IGROUPR + i / 8) = ~0u;		// all group 1
 		}
-	REG32(aGicd + GICD_CTLR) = (1u << 4) | (1u << 1);	// ARE, EnableGrp1 (security-disabled / NS view)
+	// GIC-500 drops EnableGrp1NS when it is written in the same transaction that flips ARE (nkernsa read CTLR=0x10
+	// with INTID 40 enabled+pending and HPPIR1=1023). Program ARE first, wait RWP, then enable Group 1 NS separately.
+	REG32(aGicd + GICD_CTLR) = (1u << 4);			// ARE=1 only, enables stay 0
+	WaitRwp(aGicd + GICD_CTLR);
+	REG32(aGicd + GICD_CTLR) = (1u << 4) | (1u << 1);	// ARE + EnableGrp1NS once ARE is stable
 	WaitRwp(aGicd + GICD_CTLR);
 	}
 

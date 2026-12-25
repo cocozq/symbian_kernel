@@ -334,9 +334,9 @@ extern "C" void Hw_Init3()
 	while (fast_counter() - c0 < wait) {}
 	TUint32 n = TickCount - t0;
 	if (n)
-		KPrintf("tick ok: %d ticks in 20 ms (timer PPI %d)", n, A64_TimerPpi);
+		KPrintf("tick ok: %d ticks in 20 ms (timer INTID %d)", n, A64_TimerPpi);
 	else
-		KPrintf("NO TICKS on timer PPI %d: cntv_ctl=%x daif=%x", A64_TimerPpi,
+		KPrintf("NO TICKS on timer INTID %d: cntv_ctl=%x daif=%x", A64_TimerPpi,
 				(TUint32)A64_SYSREG_READ(cntv_ctl_el0), (TUint32)A64_SYSREG_READ(daif));
 	}
 

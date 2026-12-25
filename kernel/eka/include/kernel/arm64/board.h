@@ -20,7 +20,7 @@ extern const unsigned long A64_GicdBase, A64_GicrBase;		// GICv3 distributor, fi
 extern const unsigned long A64_HeapBase, A64_HeapSize;		// RAM for the nanokernel test heap
 extern const int A64_HoldResults;							// 1: keep the final screen until the user powers off
 extern const int A64_PsciSmc;								// PSCI conduit: 1 = SMC, 0 = HVC
-extern const unsigned int A64_TimerPpi;					// EL1 virtual timer INTID (DTB arm,armv8-timer, 3rd entry + 16)
+extern const unsigned int A64_TimerPpi;					// system tick INTID: EL1 virtual timer PPI (default), or MMIO timer SPI when board sets A64_MmioTimerBase
 extern const unsigned int A64_UserCpuAffinity;			// default CPU affinity of user threads (0xffffffff = any CPU)
 unsigned int A64_CpuMpidr(int aCpu);						// PSCI target_cpu affinity of logical CPU aCpu
 unsigned int A64CpuCapacity(int aCpu);					// CPU aCpu's speed now, 1024 = the fastest core at its top clock

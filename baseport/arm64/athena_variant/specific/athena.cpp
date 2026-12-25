@@ -2,7 +2,9 @@
 // athena.cpp -- BlackBerry KEY2 (athena, Qualcomm SDM660) board for the AArch64 EKA2 port (docs/sdm660-port-plan.md).
 // Constants verified on the target unit (serial kept private): runtime DTB /sys/firmware/fdt, /proc/iomem, fb0 sysfs.
 //   GICv3: GICD 0x17a00000 (64 KB), GICR 0x17b00000 (1 MB, redistributor-stride 0x20000, 8 frames for 2x4 CPUs)
-//   Timer: EL1 virtual timer PPI 3 -> INTID 19 (<1 3 0xff08>); PSCI "smc" (A64_PsciSmc = 1)
+//   Timer: system tick from memory-mapped timer@17920000 frame 0 physical timer (SPI 8 -> INTID 40, NS-writable
+//         Group 1 SPI); EL1 virtual timer PPI 3 (INTID 19) is Group 0 Secure and GICR_IGROUPR0 is RAZ/WI from NS EL1
+//         on the k2fb boot path (SecurityExtn=1, DS=0), proven on-device by probe v7-v11. PSCI "smc" (A64_PsciSmc = 1).
 //   CPUs: MPIDR Aff0/Aff1: cluster0 = 0x000..0x003, cluster1 = 0x100..0x103. A64_Mpidr() packs Aff3:Aff2:Aff1:Aff0
 //         in 32 bits, which matches GICR_TYPER[63:32] and GICD_IROUTER's Aff1:Aff0 fields.
 //   Splash framebuffer: cont_splash_mem @ 0x9d400000 (reserved 0x2300000 = 35 MB, excluded from RAM banks by both
@@ -29,7 +31,9 @@ const unsigned long A64_GicdBase = 0x17a00000, A64_GicrBase = 0x17b00000;
 const unsigned long A64_HeapBase = 0x84000000, A64_HeapSize = 0x01000000;	// 16 MB below wlan_msa_guard@85600000 (nkernsa)
 const int A64_PsciSmc = 1;
 const int A64_HoldResults = 1;		// a human reads the result off the screen
-const unsigned int A64_TimerPpi = 19;	// Qualcomm SDM660 routes CNTV to PPI 3 (DTB <1 3 ...>)
+const unsigned int A64_TimerPpi = 40;	// system tick INTID: MMIO timer frame 0 phys timer SPI (INTID 40), routed via GICD to CPU 0
+unsigned long A64_MmioTimerBase = 0x17921000;	// non-0 selects MMIO timer tick (frame 0 TVAL +0x28, CTL +0x2c) in a64_platform.cpp
+int A64_MmioTimerIsVirt = 0;		// 0 = physical timer registers (+0x28/+0x2c)
 const unsigned int A64_UserCpuAffinity = 0xffffffff;	// any online CPU
 
 // PSCI target_cpu / GIC IROUTER affinity value for logical CPU aCpu. Logical 0 is MPIDR 0x0 (A73 cluster cpu0).
@@ -49,6 +53,7 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x17a00000, 0x00200000, 1 },		// GICv3 distributor + redistributors (0x17a00000..0x17c00000)
 	{ 0x9d400000, 0x01000000, 2 },		// splash framebuffer: first 16 MB of cont_splash (one 4320 x 1620 B frame = 0x6ac800 B)
 	{ 0x17817000, 0x00001000, 1 },		// APSS watchdog (mapped for read-only identification; not armed here)
+	{ 0x17920000, 0x00010000, 1 },		// arm,armv7-timer-mem control + frame 0 (MMIO timer SPI tick, NS EL1 reachable)
 };
 const int A64_IoRegionCount = sizeof(A64_IoRegions) / sizeof(A64_IoRegions[0]);
 
@@ -203,6 +208,7 @@ static void MmuEnable()
 extern "C" void A64_MmuInit()
 	{
 	MapBlocks(gL2Dev, 0x00000000, 0x17a00000, 0x00200000, KAttrDev);
+	MapBlocks(gL2Dev, 0x00000000, 0x17800000, 0x00200000, KAttrDev);	// 0x17800000..0x17a00000: MMIO timer @0x17920000 (L2 index 0xBC)
 	MapBlocks(gL2Ram, 0x80000000, 0x80000000, 0x05600000, KAttrWb);	// 0x80000000..0x85600000, below modem carve-outs
 	MapBlocks(gL2Ram, 0x80000000, 0x9d400000, 0x01000000, KAttrNc);	// 0x9d400000..0x9e000000 splash fb
 	gL1[0] = (TUint64)(unsigned long)gL2Dev | 3;		// VA 0..1 GB (only 0x17a00000 populated)

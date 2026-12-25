@@ -17,6 +17,16 @@ extern "C" void send_resched_ipis(TUint32 aMask);
 extern "C" TUint32 A64_MpidrIndex(TUint32 aMpidr);
 // the load balancer's per-CPU capacity (nk_bal.cpp); qcom_cpufreq.cpp gives the Pixel's, other boards: all alike
 extern "C" __attribute__((weak)) unsigned int A64CpuCapacity(int) { return 1024; }
+// Optional memory-mapped timer (arm,armv7-timer-mem) for the system tick when the EL1 virtual timer PPI is
+// unreachable from the boot security state (KEY2 k2fb enters at NS EL1 with PPI 19 in Group 0 and GICR_IGROUPR0
+// RAZ/WI). A64_MmioTimerBase = 0 (default) keeps the per-CPU CNTV sysreg timer; nonzero is the timer register base
+// (physical timer TVAL +0x28 / CTL +0x2c, or with A64_MmioTimerIsVirt=1: TVAL +0x38 / CTL +0x3c). Relative TVAL is
+// programmed from NKern::Timestamp() deltas so CNTVOFF never matters. The tick's GIC INTID (a Group 1 NS SPI on
+// such boards) is reported through A64_TimerPpi and routed to logical CPU 0.
+// NB: non-const weak defaults -- a weak `const` initialized in this TU gets constant-folded by GCC before linking
+// overrides the symbol. Non-const weak variables are always read from the linked address.
+extern "C" __attribute__((weak)) unsigned long A64_MmioTimerBase = 0;
+extern "C" __attribute__((weak)) int A64_MmioTimerIsVirt = 0;
 TSubScheduler& SubScheduler();
 
 /* ---- GIC ----------------------------------------------------------------------------------------------- */
@@ -27,7 +37,10 @@ extern "C" void A64_InitThisCpuGic()		// this CPU's redistributor: IPIs (SGI 0-7
 		{ A64_DebugPuts("*** GICv3: no redistributor for this CPU\n"); return; }
 	for (TUint32 i = 0; i < 8; ++i)
 		Gicv3_EnablePpiSgi(sgi, i, 0x80);
-	Gicv3_EnablePpiSgi(sgi, A64_TimerPpi, 0xA0);
+	if (A64_MmioTimerBase)
+		Gicv3_EnableSpi(A64_Io(A64_GicdBase), A64_TimerPpi, 0xA0, A64_CpuMpidr(0));	// Group 1 NS SPI tick -> CPU 0
+	else
+		Gicv3_EnablePpiSgi(sgi, A64_TimerPpi, 0xA0);
 	}
 
 static TUint32 BootCpuMpidr;			// CPU 0's packed affinity: where bound SPIs and device SGIs run
@@ -48,11 +61,29 @@ struct SCpuTimer { TUint64 iNextTick; TUint64 iSliceDeadline; TBool iSliceArmed;
 static SCpuTimer CpuTimer[256];
 static inline SCpuTimer& ThisCpuTimer()	{ return CpuTimer[A64_MpidrIndex(A64_Mpidr()) & 0xFF]; }
 
+static inline volatile TUint32* MmioTimerCtl()
+	{ return (volatile TUint32*)(A64_Io(A64_MmioTimerBase) + (A64_MmioTimerIsVirt ? 0x3c : 0x2c)); }
+static inline volatile TUint32* MmioTimerTval()
+	{ return (volatile TUint32*)(A64_Io(A64_MmioTimerBase) + (A64_MmioTimerIsVirt ? 0x38 : 0x28)); }
+
 static void TimerProgram(SCpuTimer& c)
 	{
 	TUint64 cval = c.iNextTick;
 	if (c.iSliceArmed && c.iSliceDeadline < cval)
 		cval = c.iSliceDeadline;
+	if (A64_MmioTimerBase)
+		{
+		// reload TVAL (clears IT_STAT and deasserts the level line) and re-enable unmasked
+		TUint64 now = NKern::Timestamp();
+		TUint64 delta = cval > now ? cval - now : 1;
+		if (delta > 0x7fffffffull)
+			delta = 0x7fffffffull;			// 32-bit TVAL range (~111 s at 19.2 MHz)
+		*MmioTimerCtl() = 0;
+		*MmioTimerTval() = (TUint32)delta;
+		*MmioTimerCtl() = 1;				// ENABLE, IT_MASK = 0
+		__asm__ __volatile__("dsb sy" ::: "memory");
+		return;
+		}
 	A64_SYSREG_WRITE(cntv_cval_el0, cval);
 	A64_SYSREG_WRITE(cntv_ctl_el0, 1);
 	__asm__ __volatile__("isb" ::: "memory");
@@ -162,6 +193,8 @@ extern "C" void A64_Irq(SThreadExcStack* aF)
 		TUint32 id = Gicv3_Ack();
 		if (id >= 1020)
 			break;							// nothing (more) pending
+		if (id == A64_TimerPpi && A64_MmioTimerBase)
+			{ *MmioTimerCtl() = 0; __asm__ __volatile__("dsb sy" ::: "memory"); }	// drop level line before EOI
 		Gicv3_Eoi(id);						// EOI first: a reschedule below may not return for a long time
 		if (id == A64_TimerPpi)
 			TimerIrq(ss, aF->iElr);

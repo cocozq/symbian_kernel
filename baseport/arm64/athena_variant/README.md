@@ -3,9 +3,13 @@
 Qualcomm SDM660 (Kryo 260, **ARMv8.0-A without PAN or LSE**), GICv3, PSCI `smc`, splash framebuffer console.
 详见工作区 `docs/sdm660-port-plan.md` 与 `reference/athena-hardware.json`。
 
-## 当前状态（P0 完成，P1 已构建验证，P2 内核骨架可编译链接）
+## 当前状态（P0/P1 真机通过，P2 单核 `nkernsa` 冒烟真机通过）
 
-- `specific/athena.cpp`：GICD `0x17a00000` / GICR `0x17b00000`、定时器 INTID 19、PSCI SMC、CPU MPIDR 表
+- **P2 单核 `nkernsa` 真机通过（2026-12-25）**：`ATHENA_CPU_LIMIT=1`、`NKSA_MAIN=select NKSA_TESTS="sem dfcquick"`（`basic` 硬编码 CPU1/SMP 线程组、`ipi` 用 Group 0 SGI，故单核集不含这两项），结果 `Tests Completed`、`FAIL 0`、`nkernsa finished, failures: 0x0`。平台层通过 `A64_MmioTimerBase`（默认 0 不影响其他板）选 MMIO TVAL 定时器，tick 中断经 `Gicv3_EnableSpi` 路由到 CPU0。
+
+- `specific/athena.cpp`：GICD `0x17a00000` / GICR `0x17b00000`、系统 tick 用内存映射定时器 `timer@17920000` 帧 0
+  物理定时器（SPI INTID 40，`A64_MmioTimerBase=0x17921000`；k2fb 路径以 NS EL1 进入且 `DS=0`，PPI 19 与 SGI 属 Secure
+  Group 0，`GICR_IGROUPR0` 对 NS RAZ/WI 无法开启；`Gicv3_InitDist` 先写 `ARE` 等 RWP 再写 `EnableGrp1NS`）、PSCI SMC、CPU MPIDR 表
   `{0x0..0x3, 0x100..0x103}`（超出 `ATHENA_CPU_LIMIT` 返回不存在的 cluster 2 `0x200`，由 `A64_CpuCount()` 的
   `AFFINITY_INFO` 探测自然截断核数）；1080×1620、**stride 4320 B**（1080 px×4，无填充；由几何校准探针实测 ABL splash 扫描行距）的字体控制台；`nkernsa` 2 MB 块恒等映射
   （RAM 只映射 `0x80000000..0x85600000`，在 modem/wlan carve-out 之前停止；splash fb 16 MB Normal NC）。
