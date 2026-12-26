@@ -123,6 +123,8 @@ extern "C" TInt A64_TimesliceRemaining()
 	return r;
 	}
 
+extern "C" __attribute__((weak)) void A64_TickHeartbeat() {}
+
 static void TimerIrq(TSubScheduler& aSS, TUint64 aElr)
 	{
 	SCpuTimer& c = ThisCpuTimer();
@@ -131,6 +133,7 @@ static void TimerIrq(TSubScheduler& aSS, TUint64 aElr)
 		{
 		do c.iNextTick += TickPeriod; while (c.iNextTick <= now);	// catch up, never fire twice for one tick
 		A64_TickHook(aSS, aElr);
+		A64_TickHeartbeat();			// weak board hook (default empty): on-screen tick/IRQ liveness counter
 		}
 	if (c.iSliceArmed && now >= c.iSliceDeadline)
 		{

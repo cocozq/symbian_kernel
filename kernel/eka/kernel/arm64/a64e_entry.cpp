@@ -35,7 +35,7 @@ extern "C" __attribute__((section(".text.entry"))) void _E32Startup(TLinAddr aRo
 	A64_DebugPuts("[ekern] static constructors: "); A64_DebugHex(n);
 	A64_DebugPuts("\n[ekern] -> KernelMain()\n");
 	KernelMain();
-	A64_DebugPuts("[ekern] KernelMain returned?!\n");
+	A64_DebugPuts("[ekern] FATAL: KernelMain returned?!\n");
 	for (;;)
 		__asm__ __volatile__("wfi");
 	}

@@ -15,10 +15,11 @@
 static inline void A64_CLI()	{ __asm__ __volatile__("msr daifset, #3" ::: "memory"); }
 /* the ISB makes an already-pending interrupt be taken at once, before the next instruction (PSTATE.{I,F} writes are
  * otherwise only guaranteed to be seen at the next context synchronization event) */
-static inline void A64_STI()	{ __asm__ __volatile__("msr daifclr, #3\n\tisb" ::: "memory"); }
+/* NS EL1 red line: only unmask IRQ (bit 1 of daifclr immediate); FIQ (Group 0 Secure on k2fb GIC) stays masked. */
+static inline void A64_STI()	{ __asm__ __volatile__("msr daifclr, #2\n\tisb" ::: "memory"); }
 /* wait for an interrupt with interrupts MASKED (a pending one still wakes the core), then take it: the AArch64
  * form of x86 "sti; hlt", race-free because WFI completes on a pending-but-masked interrupt */
-static inline void A64_IDLE()	{ __asm__ __volatile__("dsb sy\n\twfi\n\tmsr daifclr, #3" ::: "memory"); }
+static inline void A64_IDLE()	{ __asm__ __volatile__("dsb sy\n\twfi\n\tmsr daifclr, #2" ::: "memory"); }
 static inline void A64_PAUSE()	{ __asm__ __volatile__("yield" ::: "memory"); }
 
 /* MPIDR affinity packed as Aff3:Aff2:Aff1:Aff0 in 32 bits (the form ICC_SGI1R_EL1 and PSCI want split out) */

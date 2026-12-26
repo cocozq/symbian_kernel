@@ -287,7 +287,7 @@ extern void UserReadFault(TLinAddr aAddr);
 
 
 FORCE_INLINE void inline_DisableAllInterrupts()	{ __asm__ __volatile__("msr daifset, #3" ::: "memory"); }
-FORCE_INLINE void inline_EnableAllInterrupts()	{ __asm__ __volatile__("msr daifclr, #3\n\tisb" ::: "memory"); }
+FORCE_INLINE void inline_EnableAllInterrupts()	{ __asm__ __volatile__("msr daifclr, #2\n\tisb" ::: "memory"); }	// NS: IRQ only, keep FIQ masked
 
 #ifndef	__SMP__
 #undef __SPIN_LOCK_IRQ

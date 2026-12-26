@@ -104,29 +104,29 @@ void StartSecondary(TAny*)
 	__KTRACE_OPT(KBOOT,Kern::Printf("Starting secondary"));
 
 	TProcessCreateInfo info;
+	Kern::Printf("[exstart] SecondaryInfo begin");
 	TInt r = SecondaryInfo(info);
+	Kern::Printf("[exstart] SecondaryInfo r=%d ep=%08x run=%08x attr=%x", r, info.iEntryPtVeneer, info.iCodeRunAddress, info.iAttr);
 	__ASSERT_ALWAYS(r==KErrNone,Fault(EIniCreateSecondary2));
-
-	__KTRACE_OPT(KBOOT, Kern::Printf("FS entrypoint %08x",info.iFileEntryPoint));
-	__KTRACE_OPT(KBOOT, Kern::Printf("FS data size %08x",info.iDataSize));
-	__KTRACE_OPT(KBOOT, Kern::Printf("FS bss size %08x",info.iBssSize));
 
 	DProcess* pP=NULL;
 	HBuf* cmd=NULL;
 	r=Kern::ProcessCreate(pP, info, cmd, NULL);
+	Kern::Printf("[exstart] ProcessCreate r=%d pP=%x", r, (TUint32)pP);
 	__ASSERT_ALWAYS(r==KErrNone,Fault(EIniCreateSecondary3));
- 	__KTRACE_OPT(KBOOT,Kern::Printf("Secondary created"));
 
-	pP->Loaded(info);
+	TInt rLoaded = pP->Loaded(info);
+	Kern::Printf("[exstart] Loaded r=%d veneer=%08x", rLoaded, (TUint32)pP->iCodeSeg->iEntryPtVeneer);
 
 	pP->iFlags = KProcessFlagSystemPermanent|KProcessFlagSystemCritical;
 	pP->FirstThread()->iFlags |= KThreadFlagSystemPermanent;
 
 	// Start the secondary
+	Kern::Printf("[exstart] Resume begin");
 	NKern::LockSystem();
 	pP->Resume();
 	NKern::UnlockSystem();
-	__KTRACE_OPT(KBOOT,Kern::Printf("Resumed secondary"));
+	Kern::Printf("[exstart] Resume done");
 	}
 
 DECLARE_STANDARD_EXTENSION()

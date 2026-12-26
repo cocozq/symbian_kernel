@@ -326,8 +326,11 @@ static void SyncException(SThreadExcStack* aF, TUint32 aGroup)
 	if (ss.iKernLockCount || ss.iSSX.iIrqNestCount >= 0)
 		Exc::Fault(&e);									// can't run the exception handlers with the kernel locked or in an ISR
 	if (!(aF->iSpsr & 0xC0))
-		__asm__ __volatile__("msr daifclr, #3\n\tisb" ::: "memory");	// interrupts as the faulting code had them
+		__asm__ __volatile__("msr daifclr, #2\n\tisb" ::: "memory");	// IRQ as the faulting code had it; keep FIQ masked (NS)
 
+	if (fromUser)												// include undefined/unknown user exceptions (pc, esr)
+		Kern::Printf("[exc] user sync ec %02x pc %08x lr %08x far %08x esr %08x",
+			ec, e.iR15, e.iR14, e.iFaultAddress, (TUint32)aF->iEsr);
 	if (fromUser && e.iExcCode != EArmExceptionUndefinedOpcode)	// bring-up aid: where a user fault really was
 		{
 		Kern::Printf("[exc] user %s abort: pc %08x lr %08x far %08x esr %08x",

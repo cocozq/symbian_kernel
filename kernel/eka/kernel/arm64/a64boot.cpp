@@ -83,7 +83,31 @@ static void Band(TUint32 aArgb)
 #endif
 	}
 static void Die(const char* aWhy)
-	{ Put("  [a64boot] FATAL: "); Put(aWhy); Put("\n"); Band(0xFFFF0000); for (;;) __asm__ __volatile__("wfe"); }
+	{
+	// No UART and ROM code is not mapped yet (MMU off): paint the whole physical framebuffer red and draw the low
+	// 24 bits of aWhy's address as 24 binary blocks along the top (white=1, dark=0) so one photo identifies aWhy.
+	Put("  [a64boot] FATAL: "); Put(aWhy); Put("\n");
+#ifdef A64_BOOT_FB
+	volatile TUint32* fb = (volatile TUint32*)(A64_BOOT_FB);
+	const unsigned pitch = (A64_BOOT_FB_W);
+	for (unsigned y = 0; y < 1620; ++y)
+		for (unsigned x = 0; x < pitch; ++x)
+			fb[y * pitch + x] = 0xFF900000u;
+	TUint32 code = (TUint32)aWhy & 0xFFFFFFu;
+	for (int b = 0; b < 24; ++b)
+		{
+		TUint32 c = (code & (1u << b)) ? 0xFFFFFFFFu : 0xFF202020u;
+		unsigned x0 = 24 + b * 44;
+		for (unsigned y = 100; y < 240; ++y)
+			for (unsigned x = x0; x < x0 + 32; ++x)
+				fb[y * pitch + x] = c;
+		}
+	__asm__ __volatile__("dsb sy" ::: "memory");
+#else
+	Band(0xFFFF0000);
+#endif
+	for (;;) __asm__ __volatile__("wfe");
+	}
 
 static void Zero(TUint32 aPhys, TUint32 aSize)
 	{ volatile TUint64* p = (volatile TUint64*)aPhys; for (aSize >>= 3; aSize; --aSize) *p++ = 0; }
@@ -247,6 +271,11 @@ static void AddBank(TUint64 aBase, TUint64 aEnd)
 	Banks[BankCount++].iSize = (TUint32)(aEnd - aBase);
 	}
 
+// Optional board RAM holes (resident bootloader / UEFI images & buffers that must never reach the page allocator).
+// Weak default: none. Return ETrue with [aBase, aBase + aSize) for hole index aIndex (0, 1, ...), EFalse when done.
+extern "C" __attribute__((weak)) TBool A64_BoardRamHole(TInt aIndex, TUint64& aBase, TUint64& aSize)
+	{ (void)aIndex; (void)aBase; (void)aSize; return EFalse; }
+
 // The kernel's RAM banks, ascending: the DTB's map, else [aLow, A64_BOOT_RAM_END)
 static TBool RamMap(TUint64 aDtb, TUint32 aLow, const SA64IoRegion* aIo, TInt aIoCount)
 	{
@@ -255,6 +284,12 @@ static TBool RamMap(TUint64 aDtb, TUint32 aLow, const SA64IoRegion* aIo, TInt aI
 		{
 		for (TInt i = 0; i < aIoCount; ++i)
 			AddRange(Holes, HoleCount, aIo[i].iPhys, aIo[i].iSize);
+		for (TInt hi = 0; ; ++hi)
+			{
+			TUint64 hb = 0, hs = 0;
+			if (!A64_BoardRamHole(hi, hb, hs)) break;
+			if (hs) AddRange(Holes, HoleCount, hb, hs);
+			}
 		Sort(MemRanges, MemCount);
 		Sort(Holes, HoleCount);
 		for (TInt i = 0; i < MemCount; ++i)

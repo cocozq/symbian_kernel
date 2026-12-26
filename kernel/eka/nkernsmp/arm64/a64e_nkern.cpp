@@ -216,7 +216,7 @@ extern "C" void A64_ReturnToUser()
 		return;
 	for (;;)
 		{
-		__asm__ __volatile__("msr daifclr, #3" ::: "memory");
+		__asm__ __volatile__("msr daifclr, #2" ::: "memory");	// NS: IRQ only, FIQ stays masked
 		t->iCsCount = 1;								// EnterCS(): the callbacks may not be killed halfway
 		TUserModeCallback* cb = (TUserModeCallback*)__e32_atomic_swp_ord_ptr(&t->iUserModeCallbacks, 0);
 		while (cb)
@@ -232,7 +232,7 @@ extern "C" void A64_ReturnToUser()
 		__e32_memory_barrier();
 		if (t->iCsFunction)								// a deferred suspend/kill: LeaveCS acts on it
 			{
-			__asm__ __volatile__("msr daifclr, #3" ::: "memory");
+			__asm__ __volatile__("msr daifclr, #2" ::: "memory");
 			NKern::ThreadLeaveCS();
 			__asm__ __volatile__("msr daifset, #3" ::: "memory");
 			if (!t->iUserModeCallbacks)
@@ -296,13 +296,13 @@ EXPORT_C TBool TSpinLock::FlashIrqRestore(TInt aIrq)
 	return ETrue;
 	}
 
-// cutils.cia: aRequest ? "are interrupts enabled" : "are interrupts disabled" (both IRQ and FIQ, DAIF.I/F)
+// NS EL1 port: kernel interrupt enable/disable controls IRQ (DAIF.I); FIQ stays masked throughout.
 TBool InterruptsStatus(TBool aRequest)
 	{
 	TUint64 daif;
 	__asm__ __volatile__("mrs %0, daif" : "=r"(daif));
-	TUint32 masked = (TUint32)(daif >> 6) & 3;
-	return aRequest ? (masked == 0) : (masked == 3);
+	TBool irqMasked = ((daif >> 7) & 1) != 0;
+	return aRequest ? !irqMasked : irqMasked;
 	}
 
 // ncutils.cpp: CPU 0's interrupt and exception set-up. The vectors and the GIC are set by the bootstrap/variant on
@@ -361,8 +361,20 @@ EXPORT_C TInt BTrace::SetFilter(TUint aCategory, TInt aValue)
  * Small kernel helpers (cutils.cia)
  ******************************************************************************/
 // shortcut: no crash debugger in this port yet; a fault halts in NotifyCrash
-void A::StartCrashDebugger(const TAny*, TInt)
+void A::StartCrashDebugger(const TAny* aCat, TInt aReason)
 	{
+	// K::DoFault reaches here without Kern::Fault/NotifyCrash on some paths; never halt silently.
+	__asm__ __volatile__("msr daifset, #3\n\tisb" ::: "memory");
+	unsigned long long lr;
+	__asm__ __volatile__("mov %0, x30" : "=r"(lr));
+	A64_DebugPuts("\n*** FATAL K::DoFault -> StartCrashDebugger catptr=");
+	A64_DebugHex((unsigned long long)aCat);
+	A64_DebugPuts(" reason=0x");
+	A64_DebugHex((unsigned int)aReason);
+	A64_DebugPuts(" from=");
+	A64_DebugHex(lr);
+	A64_DebugPuts("\n");
+	A64_CrashReset();
 	for (;;) { __asm__ __volatile__("msr daifset, #3\n\twfi"); }
 	}
 

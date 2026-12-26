@@ -100,9 +100,9 @@ extern "C" void A64_ExecGate(SThreadExcStack* aF)
 	TUint32 n = insn & 0x7FFFFF;
 	if (insn & 0x00800000)
 		{
-		if (n == 0)										// EFastExecWaitForAnyRequest: blocks, so interrupts on
+		if (n == 0)										// EFastExecWaitForAnyRequest: blocks, so IRQs on (FIQ stays masked)
 			{
-			__asm__ __volatile__("msr daifclr, #3" ::: "memory");
+			__asm__ __volatile__("msr daifclr, #2" ::: "memory");
 			NKern::WaitForAnyRequest();
 			__asm__ __volatile__("msr daifset, #3" ::: "memory");
 			return;
@@ -120,7 +120,7 @@ extern "C" void A64_ExecGate(SThreadExcStack* aF)
 	const SSlowExecEntry* e = t->iSlowExecTable;		// -> iEntries[0]: count, invalid, preprocess sit before it
 	const TLinAddr* hdr = (const TLinAddr*)e;
 	TInt a[4] = { (TInt)aF->iX[0], (TInt)aF->iX[1], (TInt)aF->iX[2], (TInt)aF->iX[3] };
-	__asm__ __volatile__("msr daifclr, #3" ::: "memory");
+	__asm__ __volatile__("msr daifclr, #2" ::: "memory");	// NS: IRQ only, FIQ stays masked
 	TInt r;
 	if (n >= (TUint32)(TInt)hdr[-3])
 		r = ((TSlowExecFn)hdr[-2])(a[0], a[1], a[2], a[3]);	// InvalidExecHandler: panics the thread
@@ -183,6 +183,7 @@ void DThread::EpocThreadFunction(TAny* aPtr)
 		Kern::Printf("[proc] %S starts", &name);
 		}
 	TLinAddr pc = first ? p->iCodeSeg->iEntryPtVeneer : p->iReentryPoint;
+	Kern::Printf("[proc] entry pc=%08x usp=%08x", (TUint32)pc, (TUint32)usp);	// bring-up breadcrumb
 	TUint32 reason = first ? KModuleEntryReasonProcessInit : KModuleEntryReasonThreadInit;
 	t->iUserThreadState = EUserThreadRunning;
 	// the supervisor stack is empty while user code runs: every exception from EL0 then pushes its frame at the top

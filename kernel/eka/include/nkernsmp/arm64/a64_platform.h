@@ -27,6 +27,8 @@ void A64_Irq(SThreadExcStack* aFrame);
 
 /* defined by the image: work for one tick on this CPU (aElr = where the tick interrupted it) */
 void A64_TickHook(TSubScheduler& aSS, TUint64 aElr);
+// weak board hook called on each system tick from TimerIrq (default no-op): on-screen IRQ/tick liveness heartbeat
+extern "C" void A64_TickHeartbeat();
 
 /* device interrupts (SPIs): an ISR runs in A64_Irq, interrupt context, after the GIC EOI; the line is enabled and
  * routed to CPU 0 */

@@ -57,6 +57,18 @@ const SA64IoRegion A64_IoRegions[] = {
 };
 const int A64_IoRegionCount = sizeof(A64_IoRegions) / sizeof(A64_IoRegions[0]);
 
+// Extra RAM banks hole for a64boot.cpp RamMap: [0x95000000, 0xA2000000) (208 MB) covers ABL's runtime DTB copies
+// around 0x9a2..0x9ac (seen in blog) and ABL ELF load region at 0x9fa00000/0x9fa40000 at the start of bank 3.
+// Leaves bank 0 (82 MB) + high DDR above 0xA2000000 (~1.5 GB) for Symbian (~1.58 GB total, enough for IRAM test).
+int A64_BoardRamHole(int aIndex, unsigned long long& aBase, unsigned long long& aSize)
+	{
+	if (aIndex != 0)
+		return 0;
+	aBase = 0x95000000ULL;
+	aSize = 0x0D000000ULL;
+	return 1;
+	}
+
 const unsigned long A64_FbPhys = 0x9d400000;
 const int A64_FbWidth = 1080, A64_FbHeight = 1620, A64_FbStride = 4320;	// measured ABL splash scanout pitch (calibration probe)
 }
@@ -98,12 +110,201 @@ static void NewLine()
 	ClearRow(gRow + 1 < KRows ? gRow + 1 : gFirstRow);
 	}
 
+/* Full-kernel (ekern) summary mirror: pins key [iram]/[media]/[probe]/[user]/panic lines on rows 1..8 and draws
+ * a green/red/blue verdict on row 0 so a single photo suffices. Stays inactive for nkernsa runs, which drive
+ * A64_ConsoleStatus themselves (sets gStatusByTest). Plain C++ helpers only (no libc string functions linked). */
+static int gStatusByTest;
+static void DrawStatusBar(const char* aMsg, TUint32 aBg)
+	{
+	char buf[KCols + 1];
+	int n = 0;
+	buf[n++] = ' ';
+	for (const char* p = aMsg; *p && n < KCols; ++p) buf[n++] = *p;
+	while (n < KCols) buf[n++] = ' ';
+	for (int i = 0; i < KCols; ++i) DrawGlyph(i, 0, buf[i], 0xFFFFFFFF, aBg);
+	}
+static bool HasSub(const char* s, const char* sub)
+	{
+	for (const char* p = s; *p; ++p)
+		{
+		const char* a = p; const char* b = sub;
+		while (*b && *a == *b) { ++a; ++b; }
+		if (!*b) return true;
+		}
+	return false;
+	}
+static char gPinText[KPinRows][KCols + 1];
+static TUint32 gPinBg[KPinRows];
+static TUint32 gBarBg = 0xFF103060;
+static volatile unsigned gHbTicks;
+static int gStage, gFaultFlag, gIrOk, gIrFail, gPrOk, gPrFail, gUsOk, gUsFail;
+
+static void DrawPinSlot(int aSlot)
+	{
+	const char* t = gPinText[aSlot];
+	TUint32 bg = gPinBg[aSlot];
+	int i = 0;
+	for (; i < KCols && t[i]; ++i) DrawGlyph(i, 1 + aSlot, t[i], 0xFFFFFFFF, bg);
+	for (; i < KCols; ++i) DrawGlyph(i, 1 + aSlot, ' ', 0xFFFFFFFF, bg);
+	}
+static void SetPinSlot(int aSlot, const char* aLine, TUint32 aBg)
+	{
+	if (aSlot < 0 || aSlot >= KPinRows) return;
+	int i = 0;
+	for (; i < KCols && aLine[i]; ++i) gPinText[aSlot][i] = aLine[i];
+	gPinText[aSlot][i] = 0;
+	gPinBg[aSlot] = aBg;
+	DrawPinSlot(aSlot);
+	}
+static void AppendDec(char* aBuf, int& aN, int aMax, int aV)
+	{
+	char d[12]; int k = 0;
+	if (aV < 0 && aN < aMax) { aBuf[aN++] = '-'; aV = -aV; }
+	unsigned u = (unsigned)aV;
+	do { d[k++] = (char)('0' + u % 10); u /= 10; } while (u && k < 10);
+	while (k && aN < aMax) aBuf[aN++] = d[--k];
+	}
+static void RefreshEkernBar()
+	{
+	char buf[80];
+	const char* msg;
+	TUint32 bg;
+	if (gFaultFlag) { msg = "RESULT FAULT - HALT? st="; bg = 0xFF8B0000; }
+	else if (gIrFail || gPrFail || gUsFail) { msg = "RESULT FAIL st="; bg = 0xFF8B0000; }
+	else if (gIrOk && gPrOk && gUsOk) { msg = "RESULT PASS IRAM+probe+A32 st="; bg = 0xFF105830; }
+	else { msg = "ekern U0 running st="; bg = 0xFF103060; }
+	int n = 0;
+	int maxText = KCols - 14;						// leave right-most 14 columns for the tick heartbeat
+	if (maxText > 60) maxText = 60;
+	for (const char* p = msg; *p && n < maxText; ++p) buf[n++] = *p;
+	AppendDec(buf, n, maxText + 4, gStage);
+	buf[n] = 0;
+	gBarBg = bg;
+	DrawStatusBar(buf, bg);
+}
+static void DrawHeartbeatDigits()
+	{
+	if (gStatusByTest) return;
+	// Draw raw decimal tick count right-aligned in the last 12 columns of row 0 (over spaces cleared here)
+	unsigned v = gHbTicks;
+	char tmp[16];
+	int k = 0;
+	do { tmp[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 12);
+	char slots[12];
+	for (int i = 0; i < 12; ++i) slots[i] = ' ';
+	int start = 12 - k;
+	for (int i = 0; i < k; ++i) slots[start + i] = tmp[k - 1 - i];
+	for (int i = 0; i < 12; ++i)
+		DrawGlyph(KCols - 12 + i, 0, slots[i], 0xFFFFFFFF, gBarBg);
+}
+extern "C" void A64_TickHeartbeat()
+	{
+	if (gStatusByTest) return;
+	unsigned t = ++gHbTicks;
+	if ((t % 50u) == 0)							// every 50 ticks (50 ms at 1 kHz): ~8 glyph writes, ISR-cheap
+		DrawHeartbeatDigits();
+	}
+static void RedrawAllEkernPins()
+	{
+	for (int s = 0; s < KPinRows; ++s) DrawPinSlot(s);
+	RefreshEkernBar();
+	DrawHeartbeatDigits();
+}
+static void EkernSummaryLine(const char* line)
+	{
+	bool hit = false;
+	const TUint32 PBG = 0xFF103860, FBG = 0xFF700000;	// blue-ish progress pins, dark red fault pins
+	// Note: [exc] kernel abort also prints for EXPECTED trapped probes (A64Probe TExcTrap reads 0x0BAD0000 and
+	// recovers with -38, followed by [probe] PASS) -- it must NOT be treated as fatal. Likewise user SWP/LDRD
+	// fix-ups raise expected user aborts. Real fatal paths always print FAULT: / *** CRASH / *** unexpected /
+	// PANIC / FATAL or go through StartCrashDebugger -> A64_CrashReset (slot 7 root-cause line stays first).
+	if (HasSub(line, "FAULT:") || HasSub(line, "*** CRASH") || HasSub(line, "*** unexpected") ||
+	    HasSub(line, "PANIC") || HasSub(line, "FATAL"))
+		{
+		if (!gFaultFlag) SetPinSlot(7, line, FBG);
+		gFaultFlag = 1; hit = true;
+		}
+	if (HasSub(line, "[iram]"))
+		{
+		if (HasSub(line, "FAIL")) gIrFail = 1; else if (HasSub(line, "PASS")) gIrOk = 1;
+		SetPinSlot(0, line, PBG); if (gStage < 12) gStage = 12; hit = true;
+		}
+	if (!HasSub(line, "[iram]") && (HasSub(line, "InstallPhysicalDevice(Media.IRam)") || HasSub(line, "IRAM = local drive")))
+		{ SetPinSlot(1, line, PBG); hit = true; }
+	if (HasSub(line, "[probe] PASS") || HasSub(line, "[probe] FAIL"))
+		{
+		if (HasSub(line, "FAIL")) gPrFail = 1; else gPrOk = 1;
+		SetPinSlot(2, line, PBG); if (gStage < 15) gStage = 15; hit = true;
+		}
+	if (HasSub(line, "[exstart]"))
+		{
+		SetPinSlot(3, line, PBG);
+		int ns = 0;
+		if (HasSub(line, "SecondaryInfo begin")) ns = 20;
+		else if (HasSub(line, "SecondaryInfo r=")) ns = 21;
+		else if (HasSub(line, "ProcessCreate r=")) ns = 22;
+		else if (HasSub(line, "Loaded r=")) ns = 23;
+		else if (HasSub(line, "Resume begin")) ns = 24;
+		else if (HasSub(line, "Resume done")) ns = 25;
+		if (ns > gStage) gStage = ns;
+		hit = true;
+		}
+	if (HasSub(line, "[proc]"))
+		{
+		SetPinSlot(4, line, PBG);
+		if (gStage < 30) gStage = 30;
+		hit = true;
+		}
+	if (HasSub(line, "[user]"))
+		{
+		int ns = 0;
+		if (HasSub(line, "hello")) ns = 31;
+		else if (HasSub(line, "NTickCount")) ns = 32;
+		else if (HasSub(line, "ThreadId")) ns = 33;
+		else if (HasSub(line, "spun")) ns = 34;
+		else if (HasSub(line, "SWP")) ns = 35;
+		else if (HasSub(line, "LDRD")) ns = 36;
+		if (HasSub(line, "hello") || HasSub(line, "NTickCount") || HasSub(line, "ThreadId") || HasSub(line, "spun"))
+			SetPinSlot(5, line, PBG);
+		else
+			SetPinSlot(6, line, PBG);
+		if (HasSub(line, "PASS")) { gUsOk = 1; ns = 37; }
+		else if (HasSub(line, "FAIL")) { gUsFail = 1; ns = 38; }
+		if (ns > gStage) gStage = ns;
+		hit = true;
+		}
+	if (gIrOk && gPrOk && gUsOk && !gFaultFlag && !gPinText[7][0])
+		SetPinSlot(7, "ALL 3 PASS OK: IRAM + probe + A32 EL0 (idle alive)", 0xFF105830);
+	if (hit) RedrawAllEkernPins();
+	}
+static void EkernSummaryChar(char c)
+	{
+	static char line[180];
+	static int len;
+	if (c == '\n')
+		{
+		line[len] = 0;
+		if (len) EkernSummaryLine(line);
+		len = 0;
+		}
+	else if (c >= 32 && len < (int)sizeof(line) - 1)
+		line[len++] = c;
+	}
+
 extern "C" void A64_DebugPutc(char c)
 	{
 	static int started;
+	if (!gStatusByTest) EkernSummaryChar(c);
 	if (gShared && !gConsoleOn)
 		return;
-	if (!started) { started = 1; gRow = gFirstRow; for (int r = 0; r <= gRow; ++r) ClearRow(r); }
+	if (!started)
+		{
+		// Wipe the ENTIRE framebuffer so stale ABL fastboot/menu pixels can never masquerade as a live bootloader UI.
+		started = 1;
+		gRow = gFirstRow;
+		for (int r = 0; r < KRows; ++r) ClearRow(r);
+		RedrawAllEkernPins();
+		}
 	if (c == '\r') return;
 	if (c == '\n') { NewLine(); return; }
 	DrawGlyph(gCol, gRow, c, 0xFF00FF66);
@@ -114,6 +315,7 @@ extern "C" void A64_ConsoleStatus(const char* aTest, unsigned aLines, unsigned a
 	{
 	char buf[KCols + 1];
 	int n = 0;
+	gStatusByTest = 1;
 	auto put = [&](const char* s) { while (*s && n < KCols) buf[n++] = *s++; };
 	auto num = [&](unsigned v) { char d[12]; int i = 0; do { d[i++] = (char)('0' + v % 10); v /= 10; } while (v); while (i && n < KCols) buf[n++] = d[--i]; };
 	put(" "); num(aSecs); put("s  lines "); num(aLines); put("  FAIL "); num(aFails); put("  | "); put(aTest);
@@ -126,16 +328,15 @@ extern "C" void A64_ConsoleStatus(const char* aTest, unsigned aLines, unsigned a
 extern "C" void A64_ConsoleReserveTop(int aPixels)
 	{
 	gShared = 1;
-	if (aPixels > KFbH - KOverlayPixels)
-		aPixels = KFbH - KOverlayPixels;
-	int first = (aPixels + FONT_H - 1) / FONT_H;
-	if (first >= KRows - 2)
-		return;
-	gFirstRow = first;
+	// Keep the kernel console directly below pinned rows 1..KPinRows during bring-up: pushing gFirstRow down to the
+	// bottom left a band of stale ABL fastboot/menu pixels in the middle of the screen (looked like ABL menu hang).
+	(void)aPixels;
+	gFirstRow = 1 + KPinRows;
 	gCol = 0;
-	gRow = first;
-	for (int r = first; r < KRows; ++r)
+	gRow = gFirstRow;
+	for (int r = gFirstRow; r < KRows; ++r)
 		ClearRow(r);
+	RedrawAllEkernPins();
 	}
 
 extern "C" void A64_ConsoleShow(int aOn)
@@ -161,12 +362,24 @@ extern "C" void A64_Restart(int)
 	for (;;) __asm__ __volatile__("wfi");
 	}
 
+// Called by NKern::NotifyCrash right after "*** CRASH" and before its wfi loop: make sure row 0 and pins show the halt.
+extern "C" void A64_CrashReset()
+	{
+	if (!gStatusByTest)
+		{
+		if (!gFaultFlag)
+			{
+			gFaultFlag = 1;
+			SetPinSlot(7, "*** CRASH halted CPU 0 in NotifyCrash (no FAULT line)", 0xFF8B0000);
+			}
+		RedrawAllEkernPins();
+		}
+	}
+
 extern "C" void A64_ConsolePin(int aSlot, const char* aText)
 	{
 	if (aSlot < 0 || aSlot >= KPinRows) return;
-	int i = 0;
-	for (; i < KCols && aText[i]; ++i) DrawGlyph(i, 1 + aSlot, aText[i], 0xFFFFFFFF, 0xFF600000);
-	for (; i < KCols; ++i) DrawGlyph(i, 1 + aSlot, ' ', 0xFFFFFFFF, 0xFF600000);
+	SetPinSlot(aSlot, aText, 0xFF600000);
 	}
 
 /* --- MMU for nkernsa (full kernel builds its own tables in a64boot.cpp) ---------------------------------------

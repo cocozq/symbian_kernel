@@ -21,6 +21,10 @@ TInt InitExtension_medverity();
 DPhysicalDevice* CreatePhysicalDevice_medverity();
 extern "C" TUint8 __urofs_base[], __urofs_end[];		// ekern.lds: the ROFS image, empty without ROFS=1
 
+// Board hook for kernel-only (USERSIDE=0) RAM drive checks, after ELOCD + the local drives are registered.
+// Weak default does nothing, so boards that do not override it see no behaviour change.
+extern "C" __attribute__((weak)) void A64_RamDriveSelfTest() {}
+
 void A64StartMedia()
 	{
 	TInt r = InitExtension_locmedia();				// EHalGroupMedia: estart stops at ESTART_7 without it
@@ -47,4 +51,5 @@ void A64StartMedia()
 			r = InitExtension_medverity();
 		Kern::Printf("[media] ROFS hash check on local drive 2 -> %d", r);
 		}
+	A64_RamDriveSelfTest();							// board RAM drive self-check (athena USERSIDE=0: IRAM R/W)
 	}
