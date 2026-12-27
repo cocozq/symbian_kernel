@@ -57,17 +57,8 @@ const SA64IoRegion A64_IoRegions[] = {
 };
 const int A64_IoRegionCount = sizeof(A64_IoRegions) / sizeof(A64_IoRegions[0]);
 
-// Extra RAM banks hole for a64boot.cpp RamMap: [0x95000000, 0xA2000000) (208 MB) covers ABL's runtime DTB copies
-// around 0x9a2..0x9ac (seen in blog) and ABL ELF load region at 0x9fa00000/0x9fa40000 at the start of bank 3.
-// Leaves bank 0 (82 MB) + high DDR above 0xA2000000 (~1.5 GB) for Symbian (~1.58 GB total, enough for IRAM test).
-int A64_BoardRamHole(int aIndex, unsigned long long& aBase, unsigned long long& aSize)
-	{
-	if (aIndex != 0)
-		return 0;
-	aBase = 0x95000000ULL;
-	aSize = 0x0D000000ULL;
-	return 1;
-	}
+// Extra RAM hole [0x95000000, 0xA2000000) is passed to a64boot.cpp RamMap via BOOT_DEFS in variant.conf
+// (A64_BOOT_RAM_HOLE_BASE / _SIZE): pre-MMU boot must never call board functions linked at ROM-linear VMA.
 
 const unsigned long A64_FbPhys = 0x9d400000;
 const int A64_FbWidth = 1080, A64_FbHeight = 1620, A64_FbStride = 4320;	// measured ABL splash scanout pitch (calibration probe)
@@ -137,7 +128,7 @@ static char gPinText[KPinRows][KCols + 1];
 static TUint32 gPinBg[KPinRows];
 static TUint32 gBarBg = 0xFF103060;
 static volatile unsigned gHbTicks;
-static int gStage, gFaultFlag, gIrOk, gIrFail, gPrOk, gPrFail, gUsOk, gUsFail;
+static int gStage, gFaultFlag, gIrOk, gIrFail, gPrOk, gPrFail, gUsOk, gUsFail, gCfOk, gCfFail;
 
 static void DrawPinSlot(int aSlot)
 	{
@@ -169,8 +160,9 @@ static void RefreshEkernBar()
 	char buf[80];
 	const char* msg;
 	TUint32 bg;
-	if (gFaultFlag) { msg = "RESULT FAULT - HALT? st="; bg = 0xFF8B0000; }
+	if (gFaultFlag || gCfFail) { msg = "RESULT FAULT st="; bg = 0xFF8B0000; }
 	else if (gIrFail || gPrFail || gUsFail) { msg = "RESULT FAIL st="; bg = 0xFF8B0000; }
+	else if (gCfOk) { msg = "RESULT PASS USERSIDE=1 FAT C: st="; bg = 0xFF105830; }
 	else if (gIrOk && gPrOk && gUsOk) { msg = "RESULT PASS IRAM+probe+A32 st="; bg = 0xFF105830; }
 	else { msg = "ekern U0 running st="; bg = 0xFF103060; }
 	int n = 0;
@@ -219,7 +211,7 @@ static void EkernSummaryLine(const char* line)
 	// fix-ups raise expected user aborts. Real fatal paths always print FAULT: / *** CRASH / *** unexpected /
 	// PANIC / FATAL or go through StartCrashDebugger -> A64_CrashReset (slot 7 root-cause line stays first).
 	if (HasSub(line, "FAULT:") || HasSub(line, "*** CRASH") || HasSub(line, "*** unexpected") ||
-	    HasSub(line, "PANIC") || HasSub(line, "FATAL"))
+	    HasSub(line, "PANIC") || HasSub(line, "FATAL") || HasSub(line, " Panic "))
 		{
 		if (!gFaultFlag) SetPinSlot(7, line, FBG);
 		gFaultFlag = 1; hit = true;
@@ -273,7 +265,16 @@ static void EkernSummaryLine(const char* line)
 		if (ns > gStage) gStage = ns;
 		hit = true;
 		}
-	if (gIrOk && gPrOk && gUsOk && !gFaultFlag && !gPinText[7][0])
+	if (HasSub(line, "[cfat]"))
+		{
+		if (HasSub(line, "FAIL")) { gCfFail = 1; gFaultFlag = 1; SetPinSlot(7, line, FBG); SetPinSlot(1, line, FBG); if (gStage < 60) gStage = 60; }
+		else if (HasSub(line, "PASS")) { gCfOk = 1; SetPinSlot(1, line, 0xFF105830); SetPinSlot(2, line, 0xFF105830); gStage = 61; }
+		else { SetPinSlot(2, line, PBG); if (gStage < 50) gStage = 50; }
+		hit = true;
+		}
+	if (gCfOk && !gFaultFlag)
+		SetPinSlot(7, "USERSIDE=1 OK: C: FAT mount/format + file R/W on IRAM", 0xFF105830);
+	else if (gIrOk && gPrOk && gUsOk && !gFaultFlag && !gPinText[7][0])
 		SetPinSlot(7, "ALL 3 PASS OK: IRAM + probe + A32 EL0 (idle alive)", 0xFF105830);
 	if (hit) RedrawAllEkernPins();
 	}

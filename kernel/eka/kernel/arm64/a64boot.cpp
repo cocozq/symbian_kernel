@@ -271,10 +271,6 @@ static void AddBank(TUint64 aBase, TUint64 aEnd)
 	Banks[BankCount++].iSize = (TUint32)(aEnd - aBase);
 	}
 
-// Optional board RAM holes (resident bootloader / UEFI images & buffers that must never reach the page allocator).
-// Weak default: none. Return ETrue with [aBase, aBase + aSize) for hole index aIndex (0, 1, ...), EFalse when done.
-extern "C" __attribute__((weak)) TBool A64_BoardRamHole(TInt aIndex, TUint64& aBase, TUint64& aSize)
-	{ (void)aIndex; (void)aBase; (void)aSize; return EFalse; }
 
 // The kernel's RAM banks, ascending: the DTB's map, else [aLow, A64_BOOT_RAM_END)
 static TBool RamMap(TUint64 aDtb, TUint32 aLow, const SA64IoRegion* aIo, TInt aIoCount)
@@ -284,12 +280,11 @@ static TBool RamMap(TUint64 aDtb, TUint32 aLow, const SA64IoRegion* aIo, TInt aI
 		{
 		for (TInt i = 0; i < aIoCount; ++i)
 			AddRange(Holes, HoleCount, aIo[i].iPhys, aIo[i].iSize);
-		for (TInt hi = 0; ; ++hi)
-			{
-			TUint64 hb = 0, hs = 0;
-			if (!A64_BoardRamHole(hi, hb, hs)) break;
-			if (hs) AddRange(Holes, HoleCount, hb, hs);
-			}
+		// Board RAM holes come via BOOT_DEFS (never call board functions here: MMU is off and board.o code sits at its
+		// ROM-linear VMA, so a direct bl to a strong override in board.o executes unrelated bytes at its physical address).
+#ifdef A64_BOOT_RAM_HOLE_BASE
+		AddRange(Holes, HoleCount, (TUint64)A64_BOOT_RAM_HOLE_BASE, (TUint64)A64_BOOT_RAM_HOLE_SIZE);
+#endif
 		Sort(MemRanges, MemCount);
 		Sort(Holes, HoleCount);
 		for (TInt i = 0; i < MemCount; ++i)

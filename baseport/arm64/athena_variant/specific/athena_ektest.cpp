@@ -9,6 +9,17 @@
 #include <kernel/kern_priv.h>
 #include "board.h"
 
+extern "C" void A64_RamDrivePreInit()
+	{
+	// Flexible memory model starts the RAM drive chunk at size 0 (K::InitNvRam). DMediaDriverIRam::DoCreate reads
+	// Size() at driver creation to set iTotalSizeInBytes / Caps().iSize, so size it BEFORE Media.IRam is created.
+	if (TInternalRamDrive::Size() < 4 * 1024 * 1024)
+		{
+		TInt r = TInternalRamDrive::Adjust(4 * 1024 * 1024);
+		Kern::Printf("[iram] pre-init Adjust(4MB) r=%d size=%d max=%d", r, TInternalRamDrive::Size(), TInternalRamDrive::MaxSize());
+		}
+	}
+
 extern "C" void A64_RamDriveSelfTest()
 	{
 	const TInt kBytes = 4 * 1024 * 1024;

@@ -56,8 +56,10 @@ at_el1:
 	b.hs	2f
 	str	xzr, [x1], #8
 	b	1b
-2:	adrp	x1, A64_Vectors
-	add	x1, x1, :lo12:A64_Vectors
+2:	/* MMU is still off: point VBAR at BootVectors in .boot (VMA == physical address, and inside the 2 MB identity
+	 * window after MMU-on until a64e_entry.cpp installs linear A64_Vectors). Never branch to C++ from MMU-off VBAR. */
+	adrp	x1, BootVectors
+	add	x1, x1, :lo12:BootVectors
 	msr	vbar_el1, x1
 	isb
 	mov	x0, x19
@@ -97,8 +99,8 @@ A64_ApEntry:
 	add	x1, x1, x2
 	and	x1, x1, #~15
 	mov	sp, x1
-	adrp	x1, A64_Vectors
-	add	x1, x1, :lo12:A64_Vectors
+	adrp	x1, BootVectors		// physical .boot address while MMU is off (stays identity-mapped after MMU-on)
+	add	x1, x1, :lo12:BootVectors
 	msr	vbar_el1, x1
 	isb
 	bl	A64_MmuInitAp
@@ -148,3 +150,78 @@ A64_ApEntry:
 	.space	16384
 	.global	__boot_stack_top
 __boot_stack_top:
+
+/* Pre-MMU / identity-window exception trap: self-contained physical handler in .boot (VMA == LMA, inside the 2 MB
+ * identity block kept until a64e_entry.cpp switches to linear A64_Vectors). Uses NO stack memory and calls NO C++,
+ * so it cannot double-fault on an uninitialized stack or jump to an unmapped linear address. Paints:
+ *   y=0..23 red header; y=64.. ESR_EL1[31:0]; y=192.. FAR_EL1[31:0]; y=320.. ELR_EL1[31:0]
+ * each as 32 MSB-left blocks (x byte offset 96 + n*128, width 20 px, gap 12 px): white=1, dark=0. */
+	.section .text, "ax"
+	.balign	2048
+	.global	BootVectors
+BootVectors:
+	.rept	16
+	b	boot_exc_common
+	.balign	128
+	.endr
+
+boot_exc_common:
+	msr	daifset, #0xf
+	mrs	x28, esr_el1
+	mrs	x27, far_el1
+	mrs	x29, elr_el1
+	/* red header bar: rows 0..23, 1080 pixels wide */
+	movz	x9, #0x9d40, lsl #16
+	movz	w7, #0
+	movk	w7, #0xffff, lsl #16		// 0xffff0000
+	mov	w10, #24
+1:	mov	w11, #1080
+2:	str	w7, [x9], #4
+	subs	w11, w11, #1
+	b.ne	2b
+	subs	w10, w10, #1
+	b.ne	1b
+
+	mov	x0, x28
+	mov	w1, #64
+	bl	boot_paint_word
+	mov	x0, x27
+	mov	w1, #192
+	bl	boot_paint_word
+	mov	x0, x29
+	mov	w1, #320
+	bl	boot_paint_word
+	dsb	sy
+3:	wfe
+	b	3b
+
+/* inputs: x0 = 32-bit value (MSB first), w1 = start y. Clobbers x0, x4..x13 only (x28/x27/x29/x30 preserved for ret). */
+boot_paint_word:
+	movz	x8, #0x9d40, lsl #16
+	movz	w9, #4320
+	mul	w9, w1, w9
+	add	x8, x8, x9			// x8 = band start row ptr
+	mov	w6, #96				// byte x offset of block 0 (24 px * 4)
+	mov	w4, #32
+1:	ands	x5, x0, #0x80000000
+	b.ne	2f
+	movz	w7, #0
+	movk	w7, #0xff00, lsl #16		// dark: 0xff000000
+	b	3f
+2:	mov	w7, #-1				// white: 0xffffffff
+3:	add	x12, x8, x6
+	mov	w10, #64
+4:	mov	w13, #10
+	movz	w14, #4320
+5:	stp	w7, w7, [x12], #8		// 2 px (8 B) x 10 = 80 B = 20 px per row
+	subs	w13, w13, #1
+	b.ne	5b
+	sub	x12, x12, #80
+	add	x12, x12, x14			// next row's block start (+4320 B)
+	subs	w10, w10, #1
+	b.ne	4b
+	add	w6, w6, #128			// next block byte offset (+32 px)
+	lsl	x0, x0, #1
+	subs	w4, w4, #1
+	b.ne	1b
+	ret

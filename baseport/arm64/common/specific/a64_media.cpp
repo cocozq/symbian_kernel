@@ -24,6 +24,10 @@ extern "C" TUint8 __urofs_base[], __urofs_end[];		// ekern.lds: the ROFS image, 
 // Board hook for kernel-only (USERSIDE=0) RAM drive checks, after ELOCD + the local drives are registered.
 // Weak default does nothing, so boards that do not override it see no behaviour change.
 extern "C" __attribute__((weak)) void A64_RamDriveSelfTest() {}
+// Board hook BEFORE the IRAM physical/media driver is created (DMediaDriverIRam::DoCreate reads
+// TInternalRamDrive::Size() once, so an Adjust after install would leave caps/partition length at 0).
+// Called only when local drive 0 is the RAM drive (no persistent block device). Weak default does nothing.
+extern "C" __attribute__((weak)) void A64_RamDrivePreInit() {}
 
 void A64StartMedia()
 	{
@@ -33,6 +37,15 @@ void A64StartMedia()
 	r = ld ? Kern::InstallLogicalDevice(ld) : KErrNoMemory;
 	Kern::Printf("[media] InstallLogicalDevice(LocDrv) -> %d", r);
 	TBool blk = A64Blk_Start() == KErrNone;				// a persistent disk: it is local drive 0, else the RAM drive
+	if (!blk)										// RAM drive C:: size the flexible chunk before Media.IRam reads Size()
+		{
+		A64_RamDrivePreInit();						// board override first (weak default does nothing)
+		if (TInternalRamDrive::Size() < 4 * 1024 * 1024)
+			{
+			TInt ar = TInternalRamDrive::Adjust(4 * 1024 * 1024);
+			Kern::Printf("[iram] default pre-init Adjust(4MB) r=%d size=%d", ar, TInternalRamDrive::Size());
+			}
+		}
 	DPhysicalDevice* pd = blk ? CreatePhysicalDevice_medblk() : CreatePhysicalDevice_medint();
 	r = pd ? Kern::InstallPhysicalDevice(pd) : KErrNoMemory;
 	Kern::Printf("[media] InstallPhysicalDevice(%s) -> %d", blk ? "Media.Blk" : "Media.IRam", r);

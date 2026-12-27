@@ -13,6 +13,9 @@
 #      ROFS = 1: Z: is composite (docs/filesystem.md FS4a) -- the section keeps the core (the file server, estart, the
 #      file system plug-ins, the locale, and everything they import), rofsbuild packs the rest into rofs.img (plain
 #      E32 images, loaded into RAM), and estart.txt gains the ROFS line.
+#      Optional bring-up slimming (unset = unchanged default): USERROM_ONLY = comma-separated allow-list of Z: paths
+#      (only those plus Sys\Data\estart.txt are kept, and the UI font is omitted); USERROM_EXTRA_XIP = semicolon-separated
+#      Z:=hostfile pairs appended as --xip after SKIP/USERROM_ONLY filtering (e.g. a custom test SYSSTART.EXE).
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 S2010=${S2010:-/s2010}
@@ -41,11 +44,16 @@ res, n = [], 0
 # estart starts SYSSTART.EXE (neoui, the Rust UI) in preference to EWSRV.EXE (the window server -> eshell); leaving
 # SYSSTART out (USERROM_SKIP) gives the eshell console
 SKIP = {x.strip().lower() for x in (sys.argv[5] if len(sys.argv) > 5 else "").split(",") if x.strip()}
+ONLY_RAW = os.environ.get("USERROM_ONLY", "")
+ONLY = {x.strip().lower() for x in ONLY_RAW.split(",") if x.strip()} if ONLY_RAW.strip() else None
+EXTRA = [x for x in os.environ.get("USERROM_EXTRA_XIP", "").split(";") if x.strip()]
 for opt, val in zip(words[0::2], words[1::2]):
     if opt not in ("--xip", "--data"):
         continue
     z, _, path = val.partition("=")
     if z.lower() in SKIP:
+        continue
+    if ONLY is not None and z.lower() not in ONLY and z.lower() != r"sys\data\estart.txt":
         continue
     host = estart if z.lower() == r"sys\data\estart.txt" else root + "/" + path
     # without SYSSTART (the eshell ROM) nothing serves econs_twin's !E32WindowServer, which the UI ROM maps as
@@ -56,7 +64,14 @@ for opt, val in zip(words[0::2], words[1::2]):
     n += 1
 # the window server's font, which NeoSymbian/build keeps on C: (its ROM placed it so fntstore's in-place path faulted); in
 # this section data files are word-aligned and fbserv uses it from Z: as is
-res += ["--data", r"Resource\Fonts\ceurope.gdr=" + root + "/src/oss.FCL.sf.os.graphics/graphicstest/uibench/data/CEUROPE.GDR"]
+if ONLY is None:
+    res += ["--data", r"Resource\Fonts\ceurope.gdr=" + root + "/src/oss.FCL.sf.os.graphics/graphicstest/uibench/data/CEUROPE.GDR"]
+for item in EXTRA:
+    ez, eq, epath = item.partition("=")
+    if not eq:
+        raise SystemExit("bad USERROM_EXTRA_XIP entry (want Z:=path): " + item)
+    res += ["--xip", ez + "=" + epath]
+    n += 1
 if rofs:
     # the core: what starts before Z: is composite (EFILE, ESTART and its estart.txt, the file system plug-ins, the
     # locale and keymap DLLs), closed over their imports -- an XIP image can't import a ROFS DLL (prelinked ordinals)
