@@ -14,7 +14,9 @@
 #      file system plug-ins, the locale, and everything they import), rofsbuild packs the rest into rofs.img (plain
 #      E32 images, loaded into RAM), and estart.txt gains the ROFS line.
 #      Optional bring-up slimming (unset = unchanged default): USERROM_ONLY = comma-separated allow-list of Z: paths
-#      (only those plus Sys\Data\estart.txt are kept, and the UI font is omitted); USERROM_EXTRA_XIP = semicolon-separated
+#      (only those plus Sys\Data\estart.txt are kept, and the UI font is omitted unless USERROM_FONT=1);
+#      USERROM_FONT = 1 keeps Resource\Fonts\ceurope.gdr even with USERROM_ONLY (needed by the window server/eshell);
+#      USERROM_EXTRA_XIP = semicolon-separated
 #      Z:=hostfile pairs appended as --xip after SKIP/USERROM_ONLY filtering (e.g. a custom test SYSSTART.EXE).
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd)
@@ -64,7 +66,7 @@ for opt, val in zip(words[0::2], words[1::2]):
     n += 1
 # the window server's font, which NeoSymbian/build keeps on C: (its ROM placed it so fntstore's in-place path faulted); in
 # this section data files are word-aligned and fbserv uses it from Z: as is
-if ONLY is None:
+if ONLY is None or os.environ.get("USERROM_FONT"):
     res += ["--data", r"Resource\Fonts\ceurope.gdr=" + root + "/src/oss.FCL.sf.os.graphics/graphicstest/uibench/data/CEUROPE.GDR"]
 for item in EXTRA:
     ez, eq, epath = item.partition("=")

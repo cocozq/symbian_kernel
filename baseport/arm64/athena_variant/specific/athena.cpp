@@ -54,6 +54,11 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x9d400000, 0x01000000, 2 },		// splash framebuffer: first 16 MB of cont_splash (one 4320 x 1620 B frame = 0x6ac800 B)
 	{ 0x17817000, 0x00001000, 1 },		// APSS watchdog (mapped for read-only identification; not armed here)
 	{ 0x17920000, 0x00010000, 1 },		// arm,armv7-timer-mem control + frame 0 (MMIO timer SPI tick, NS EL1 reachable)
+	{ 0x00100000, 0x00094000, 1 },		// P4: GCC clocks/votes (BLSP1 AHB vote 0x52004, QUP1 RCG 0x19020, QUP4 RCG 0x1f020)
+	{ 0x0c175000, 0x00001000, 1 },		// P4: BLSP1 QUP1 I2C (physical keyboard STMPE at 0x40)
+	{ 0x0c178000, 0x00001000, 1 },		// P4: BLSP1 QUP4 I2C (screen touch Synaptics RMI4 at 0x70)
+	{ 0x03100000, 0x00200000, 1 },		// P4: TLMM SOUTH tile (gpio2/3 QUP1 SDA/SCL, gpio42 keyboard vdd)
+	{ 0x03900000, 0x00100000, 1 },		// P4: TLMM NORTH tile (gpio13/14/15/61/67; GPIO 53 panel reset intentionally unused)
 };
 const int A64_IoRegionCount = sizeof(A64_IoRegions) / sizeof(A64_IoRegions[0]);
 
@@ -176,7 +181,7 @@ static void RefreshEkernBar()
 }
 static void DrawHeartbeatDigits()
 	{
-	if (gStatusByTest) return;
+	if (gStatusByTest || !gConsoleOn) return;
 	// Draw raw decimal tick count right-aligned in the last 12 columns of row 0 (over spaces cleared here)
 	unsigned v = gHbTicks;
 	char tmp[16];
@@ -198,6 +203,7 @@ extern "C" void A64_TickHeartbeat()
 	}
 static void RedrawAllEkernPins()
 	{
+	if (!gConsoleOn) return;
 	for (int s = 0; s < KPinRows; ++s) DrawPinSlot(s);
 	RefreshEkernBar();
 	DrawHeartbeatDigits();
@@ -295,9 +301,9 @@ static void EkernSummaryChar(char c)
 extern "C" void A64_DebugPutc(char c)
 	{
 	static int started;
-	if (!gStatusByTest) EkernSummaryChar(c);
-	if (gShared && !gConsoleOn)
+	if (!gConsoleOn)
 		return;
+	if (!gStatusByTest) EkernSummaryChar(c);
 	if (!started)
 		{
 		// Wipe the ENTIRE framebuffer so stale ABL fastboot/menu pixels can never masquerade as a live bootloader UI.
@@ -329,6 +335,8 @@ extern "C" void A64_ConsoleStatus(const char* aTest, unsigned aLines, unsigned a
 extern "C" void A64_ConsoleReserveTop(int aPixels)
 	{
 	gShared = 1;
+	if (!gConsoleOn)
+		return;
 	// Keep the kernel console directly below pinned rows 1..KPinRows during bring-up: pushing gFirstRow down to the
 	// bottom left a band of stale ABL fastboot/menu pixels in the middle of the screen (looked like ABL menu hang).
 	(void)aPixels;
@@ -344,11 +352,63 @@ extern "C" void A64_ConsoleShow(int aOn)
 	{
 	gConsoleOn = aOn != 0;
 	if (gConsoleOn && gShared)
+		{
 		for (int r = gFirstRow; r < KRows; ++r)
 			ClearRow(r);
+		RedrawAllEkernPins();
+		}
 	}
 
 extern "C" int A64_ConsoleShown() { return gConsoleOn; }
+
+// P4 bring-up status strip drawn directly into the splash framebuffer at glyph rows 10..21 (12 slots, well below
+// the eshell prompt area). Independent of gConsoleOn. Drawn immediately on text/color change; a periodic timer in
+// athena_qup.cpp calls A64_P4RedrawStatus() + A64_P4TouchOverlay() every 300 ms so EWSRV repainting its white window
+// cannot permanently erase diagnostics or the touch indicator box.
+extern "C" void AthenaQupEnsureStatusTimer(void);
+
+static char gP4Cache[12][KCols + 1];
+static TUint32 gP4Color[12];
+static int gP4Used[12];
+
+static void P4DrawRow(int aSlot)
+	{
+	for (int c = 0; c < KCols; ++c)
+		DrawGlyph(c, 10 + aSlot, gP4Cache[aSlot][c], gP4Color[aSlot], 0xFF101820u);
+	}
+
+extern "C" void A64_P4Status(int aSlot, const char* aText, unsigned aColor)
+	{
+	if (aSlot < 0 || aSlot >= 12)
+		return;
+	char tmp[KCols + 1];
+	int n = 0;
+	for (; n < KCols && aText && aText[n]; ++n)
+		tmp[n] = aText[n];
+	for (; n < KCols; ++n)
+		tmp[n] = ' ';
+	tmp[KCols] = 0;
+	bool same = gP4Used[aSlot] && gP4Color[aSlot] == (TUint32)aColor;
+	for (int c = 0; c < KCols && same; ++c)
+		if (gP4Cache[aSlot][c] != tmp[c])
+			same = false;
+	if (same)
+		return;
+	gP4Used[aSlot] = 1;
+	gP4Color[aSlot] = (TUint32)aColor;
+	for (int c = 0; c <= KCols; ++c)
+		gP4Cache[aSlot][c] = tmp[c];
+	P4DrawRow(aSlot);
+	// Start the background status redraw timer lazily on first status line (thread context).
+	AthenaQupEnsureStatusTimer();
+	}
+
+extern "C" void A64_P4RedrawStatus()
+	{
+	for (int s = 0; s < 12; ++s)
+		if (gP4Used[s])
+			P4DrawRow(s);
+	}
 
 // Kern::Restart (also triggered on controlled reboot paths): PSCI SYSTEM_RESET (SMC 0x84000009, conduit "smc").
 // Never writes a boot reason or touches boot/recovery slots -> resets into normal boot. Faults use A64_CrashReset
