@@ -34,6 +34,22 @@ const int A64_HoldResults = 1;		// a human reads the result off the screen
 const unsigned int A64_TimerPpi = 40;	// system tick INTID: MMIO timer frame 0 phys timer SPI (INTID 40), routed via GICD to CPU 0
 unsigned long A64_MmioTimerBase = 0x17921000;	// non-0 selects MMIO timer tick (frame 0 TVAL +0x28, CTL +0x2c) in a64_platform.cpp
 int A64_MmioTimerIsVirt = 0;		// 0 = physical timer registers (+0x28/+0x2c)
+// SMP (Phase 3): Group 1 NS SPI software doorbells replace SGI IPIs (SGIs/PPIs 0-31 are Secure Group 0 under k2fb
+// NS EL1; GICD_TYPER.MBIS=1 on this GIC-500). INTIDs 55..62 = SPIs 23..30: DTB-verified free of every peripheral IRQ
+// (avoids SPI 18 = INTID 50 PMIC bat-if and SPI 22 = INTID 54 gladiator), clear of INTID 36 (secure) and timer
+// INTIDs 39..46, and inside the hardware-verified NS-controllable GICD_ISENABLER1 mask (0xffffffef). Static IROUTER
+// per target CPU; GICD_SETSPI_NSR / CLRSPI_NSR trigger and clear them. Never touches Group 0 or FIQ.
+unsigned long A64_IpiDoorbellBase = 55;	// non-0 enables SPI doorbell IPIs in a64_platform.cpp / a64s_ncsched.cpp
+// Per-CPU MMIO timer frames from DTB timer@17920000: frame 0 phys 0x17921000 / INTID 40 (CPU0, unchanged),
+// frame n (1..6) phys 0x17921000 + (n+1)*0x1000 / INTID 40+n (CPU1..CPU6). Hardware CNTTIDR=0x01111117 has 7 frames
+// (0..6) only, so logical CPU 7 (and any frame whose CNTACRn lacks NS RPCT|RWPT=0x21) ticks via CPU 0's doorbell kick.
+// Frames 0..6 + CNTCTLBase all lie inside the already mapped Device region {0x17920000, 0x10000}.
+unsigned long A64_MmioTimerPerCpu = (ATHENA_CPU_LIMIT > 1) ? 1UL : 0UL;
+unsigned long A64_CntCtlBase = 0x17920000UL;
+unsigned long A64_MmioTimerFramePhys[8] = {
+	0x17921000UL, 0x17923000UL, 0x17924000UL, 0x17925000UL,
+	0x17926000UL, 0x17927000UL, 0x17928000UL, 0UL
+};
 const unsigned int A64_UserCpuAffinity = 0xffffffff;	// any online CPU
 
 // PSCI target_cpu / GIC IROUTER affinity value for logical CPU aCpu. Logical 0 is MPIDR 0x0 (A73 cluster cpu0).
@@ -365,7 +381,9 @@ extern "C" int A64_ConsoleShown() { return gConsoleOn; }
 // the eshell prompt area). Independent of gConsoleOn. Drawn immediately on text/color change; a periodic timer in
 // athena_qup.cpp calls A64_P4RedrawStatus() + A64_P4TouchOverlay() every 300 ms so EWSRV repainting its white window
 // cannot permanently erase diagnostics or the touch indicator box.
-extern "C" void AthenaQupEnsureStatusTimer(void);
+// Weak no-op fallback so standalone nkernsa (which links board.o without variant_drivers' QUP objects) still
+// links; full kernel links athena_qup.o's strong definition and overrides it cleanly.
+extern "C" __attribute__((weak)) void AthenaQupEnsureStatusTimer(void) {}
 
 static char gP4Cache[12][KCols + 1];
 static TUint32 gP4Color[12];

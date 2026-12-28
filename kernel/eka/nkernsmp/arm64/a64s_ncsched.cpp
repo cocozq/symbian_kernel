@@ -41,6 +41,8 @@ extern "C" __attribute__((weak)) void board_fpu_save(NThreadBase*) {}
 extern "C" __attribute__((weak)) void board_fpu_restore(NThreadBase*) {}
 TSubScheduler& SubScheduler();   // a64s_ncutils.cpp
 extern "C" TUint32 A64_MpidrIndex(TUint32 aMpidr);   // a64s_ncutils.cpp
+extern "C" TBool A64_SendIpiDoorbell(TUint32 aMpidr, TUint32 aVector);	// a64_platform.cpp: Group 1 NS SPI doorbell IPI
+extern "C" unsigned long A64_IpiDoorbellBase;							// non-0 when doorbells replace SGIs (KEY2 NS EL1)
 
 /* =====================================================================
  *  Per-CPU / global singletons  (normally nkernsmp/x86/ncglob.cpp)
@@ -94,6 +96,8 @@ EXPORT_C TBool TSpinLock::FlashPreempt()
  * ===================================================================== */
 extern "C" void send_ipi(TUint32 aMpidr, TUint32 aVector)
     {
+    if (A64_SendIpiDoorbell(aMpidr, aVector))
+        return;                         /* SPI doorbell: queues aVector in target's bitmask + SETSPI_NSR */
     A64_SendSgi(aMpidr, aVector);    /* one system-register write: no two-step ICR sequence to protect */
     }
 
@@ -173,6 +177,12 @@ static void wait_self_sgi(TUint32 aVector, TUint32 aIrqCount0)
             {
             if ((A64_SYSREG_READ(S3_0_C12_C12_2) & 0xFFFFFF) == aVector)	/* ICC_HPPIR1_EL1: highest pending */
                 return;
+            if (A64_IpiDoorbellBase)
+                {
+                TUint32 h = (TUint32)(A64_SYSREG_READ(S3_0_C12_C12_2) & 0xFFFFFF);
+                if (h >= A64_IpiDoorbellBase && h < A64_IpiDoorbellBase + (TUint32)KMaxCpus)
+                    return;                 /* doorbell pending (incl. self doorbell): A64_STI's isb takes it */
+                }
             }
         else if (ss.iSSX.iIrqCount != aIrqCount0)
             return;

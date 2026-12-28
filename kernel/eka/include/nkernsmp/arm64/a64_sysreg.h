@@ -10,9 +10,12 @@
 #define A64_SYSREG_READ(reg)		({ TUint64 _v; __asm__ __volatile__("mrs %0, " #reg : "=r"(_v) :: "memory"); _v; })
 #define A64_SYSREG_WRITE(reg, v)	__asm__ __volatile__("msr " #reg ", %0" :: "r"((TUint64)(v)) : "memory")
 
-/* DAIF.I (bit 7) and DAIF.F (bit 6): masking both is "all interrupts off" (the ARM port's CPSIDIF) */
-#define A64_DAIF_IF		0xC0
-static inline void A64_CLI()	{ __asm__ __volatile__("msr daifset, #3" ::: "memory"); }
+/* DAIF.I (bit 7 = 0x80) is the IRQ mask used by NKern::DisableAllInterrupts/RestoreInterrupts tokens and A64_CLI/STI.
+ * Never include DAIF.F (0x40) in A64_DAIF_IF: at NS EL1 on the KEY2 k2fb path FIQ is permanently masked (F = 1 always),
+ * so a (daif & 0xC0) token was ALWAYS nonzero and RestoreInterrupts ALWAYS took the A64_CLI() branch -- leaving IRQs
+ * masked in thread context after the first KPrintf/Sleep and starving doorbell IPIs to that CPU. Only touch bit 1 (#2). */
+#define A64_DAIF_IF		0x80
+static inline void A64_CLI()	{ __asm__ __volatile__("msr daifset, #2" ::: "memory"); }
 /* the ISB makes an already-pending interrupt be taken at once, before the next instruction (PSTATE.{I,F} writes are
  * otherwise only guaranteed to be seen at the next context synchronization event) */
 /* NS EL1 red line: only unmask IRQ (bit 1 of daifclr immediate); FIQ (Group 0 Secure on k2fb GIC) stays masked. */

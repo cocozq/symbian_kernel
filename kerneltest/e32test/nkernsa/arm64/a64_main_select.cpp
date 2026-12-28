@@ -112,9 +112,16 @@ static void TestDFCsQuick()
 	}
 #endif
 
+#ifdef SEL_SMPDIAG
+extern "C" void A64_SmpDiagTest(void);
+#endif
+
 void Main(TAny*)
 	{
 	TEST_PRINT("Selected tests (a64_main_select)");
+#ifdef SEL_SMPDIAG
+	A64_SmpDiagTest();
+#endif
 #ifdef SEL_BENCH
 	BenchmarkTests();
 #endif

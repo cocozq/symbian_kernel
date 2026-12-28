@@ -56,10 +56,17 @@ at_el1:
 	b.hs	2f
 	str	xzr, [x1], #8
 	b	1b
-2:	/* MMU is still off: point VBAR at BootVectors in .boot (VMA == physical address, and inside the 2 MB identity
-	 * window after MMU-on until a64e_entry.cpp installs linear A64_Vectors). Never branch to C++ from MMU-off VBAR. */
+2:	/* Full kernel (ekern) MMU is still off: point VBAR at BootVectors in .boot (VMA == physical address, and inside
+	 * the 2 MB identity window after MMU-on until a64e_entry.cpp installs linear A64_Vectors). Standalone nkernsa
+	 * never goes through a64e_entry.cpp and is linked 1:1 (VMA == PA), so it uses A64_Vectors from the start (the
+	 * boot_common brk #0x1234 self-test and all later IRQs require it; nkernsa regression from 90f32cb). */
+#ifdef A64_EKERN
 	adrp	x1, BootVectors
 	add	x1, x1, :lo12:BootVectors
+#else
+	adrp	x1, A64_Vectors
+	add	x1, x1, :lo12:A64_Vectors
+#endif
 	msr	vbar_el1, x1
 	isb
 	mov	x0, x19
@@ -99,8 +106,8 @@ A64_ApEntry:
 	add	x1, x1, x2
 	and	x1, x1, #~15
 	mov	sp, x1
-	adrp	x1, BootVectors		// physical .boot address while MMU is off (stays identity-mapped after MMU-on)
-	add	x1, x1, :lo12:BootVectors
+	adrp	x1, A64_Vectors		// nkernsa identity map keeps A64_Vectors valid before and after A64_MmuInitAp
+	add	x1, x1, :lo12:A64_Vectors
 	msr	vbar_el1, x1
 	isb
 	bl	A64_MmuInitAp

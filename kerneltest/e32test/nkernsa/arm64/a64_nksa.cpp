@@ -20,6 +20,9 @@ extern "C" void generic_ipi_isr(TSubScheduler* aS);		// nkernsmp/nkern.cpp
 extern "C" void run_event_handlers(TSubScheduler* aS);	// nkernsmp/nk_irq.cpp
 extern "C" void resched_ipi_ack(TSubScheduler* aSS);		// a64s_ncsched.cpp
 extern "C" volatile TUint32 A64_HandshakeEarly;
+extern "C" volatile TUint32 A64_DoorbellIrqTotal;		// a64_platform.cpp diagnostics
+extern "C" TUint32 A64_MmioTimerNsMask;
+extern "C" TUint32 A64_CntAcrDump[8];
 extern "C" void send_resched_ipis(TUint32 aMask);
 TSubScheduler& SubScheduler();
 
@@ -549,6 +552,85 @@ static void PutDec(TUint32 v)
 	while (i) { char c[2] = { d[--i], 0 }; A64_DebugPuts(c); }
 	}
 
+
+/* --- SMP bring-up diagnostic (NKSA_TESTS="smpdiag" -> SEL_SMPDIAG): bounded, non-hanging, prints GIC routing,
+ * tick/doorbell/timer IRQ counts and direct ping results, then returns to Main -> __finish (holds screen). */
+extern "C" unsigned long A64_IpiDoorbellBase;
+extern "C" unsigned long A64_MmioTimerFramePhys[8];
+extern "C" volatile TUint32 A64_DoorbellIrqBySlot[64];
+extern "C" volatile TUint32 A64_TimerIrqBySlot[64];
+extern "C" TBool A64_SendIpiDoorbell(TUint32 aMpidr, TUint32 aVector);
+extern "C" TUint32 A64_MpidrIndex(TUint32 aMpidr);
+
+static TUint32 DiagGicRd(TUint32 aOff) { return *(volatile TUint32*)(A64_Io(A64_GicdBase) + aOff); }
+
+static volatile TUint32 DiagIpiHits;
+class SDiagIPI : public TGenericIPI
+	{
+public:
+	static void Isr(TGenericIPI*) { __atomic_fetch_add(&DiagIpiHits, 1u, __ATOMIC_RELAXED); }
+	};
+
+void A64_SmpDiagTest()
+	{
+	NKern::EnableAllInterrupts();			// CPU 0 IRQs unmasked for the whole diag window
+	int ncpu = NKern::NumberOfCpus();
+	KPrintf("SMPDIAG ncpu=%d schedCpus=%d daif=%x PMR=%x GCTL=%x",
+			ncpu, TheScheduler.iNumCpus, (TUint32)A64_SYSREG_READ(daif),
+			(TUint32)A64_SYSREG_READ(S3_0_C4_C6_0), DiagGicRd(0));
+	// Compact GIC register readback for the doorbells of CPUs 0..min(ncpu,3) only (save screen rows).
+	for (int i = 0; i < ncpu && i < 4; ++i)
+		{
+		TUint32 db = (TUint32)A64_IpiDoorbellBase + (TUint32)i;
+		KPrintf("c%d DB %d: EN=%d IROUTER=%x_%x CTLR=%x", i, db,
+				(DiagGicRd(0x100 + (db / 32) * 4) >> (db % 32)) & 1,
+				DiagGicRd(0x6004 + 8 * db), DiagGicRd(0x6000 + 8 * db), DiagGicRd(0));
+		}
+	TUint32 t0hook[8], t0tirq[8], t0db[8];
+	for (int i = 0; i < ncpu && i < 8; ++i)
+		{
+		TUint32 slot = A64_MpidrIndex(A64_CpuMpidr(i)) & 63;
+		t0hook[i] = CpuTicks[i];
+		t0tirq[i] = A64_TimerIrqBySlot[slot];
+		t0db[i] = A64_DoorbellIrqBySlot[slot];
+		}
+	NKern::Sleep(1000);
+	KPrintf("after 1s (deltas) daif=%x doorbellTotal=%d:", (TUint32)A64_SYSREG_READ(daif), A64_DoorbellIrqTotal);
+	for (int i = 0; i < ncpu && i < 8; ++i)
+		{
+		TUint32 slot = A64_MpidrIndex(A64_CpuMpidr(i)) & 63;
+		KPrintf("c%d tick+%d tmrIrq+%d db+%d mpidr=%x", i,
+				CpuTicks[i] - t0hook[i], A64_TimerIrqBySlot[slot] - t0tirq[i],
+				A64_DoorbellIrqBySlot[slot] - t0db[i], A64_CpuMpidr(i));
+		}
+	// raw doorbell self + cross-CPU pings (vector 1 with empty iNextIPI -> harmless no-op ISR)
+	for (int i = 0; i < ncpu && i < 8; ++i)
+		{
+		TUint32 mp = A64_CpuMpidr(i), slot = A64_MpidrIndex(mp) & 63;
+		TUint32 id = (TUint32)A64_IpiDoorbellBase + (TUint32)i;
+		TUint32 b = A64_DoorbellIrqBySlot[slot];
+		for (int k = 0; k < 50; ++k) { A64_SendIpiDoorbell(mp, 1); A64_PAUSE(); }
+		TUint64 t0 = fast_counter();
+		while (fast_counter() - t0 < (TUint64)NKern::TimestampFrequency() / 5) A64_PAUSE();
+		KPrintf("raw ping c%d (ID %d): dbIRQ+%d PND=%d", i, id, A64_DoorbellIrqBySlot[slot] - b,
+				(DiagGicRd(0x200 + (id / 32) * 4) >> (id % 32)) & 1);
+		}
+	// real TGenericIPI to each CPU (heap objects never deleted -> safe even on loss)
+	for (int target = 0; target < ncpu && target < 8; ++target)
+		{
+		SDiagIPI* d = new SDiagIPI;
+		DiagIpiHits = 0;
+		if (d)
+			{
+			d->Queue(&SDiagIPI::Isr, 1u << target);
+			TUint64 t0 = fast_counter(), lim = (TUint64)NKern::TimestampFrequency() / 5;
+			while (d->iNext && fast_counter() - t0 < lim) A64_PAUSE();
+			KPrintf("TGIPI c%d: q=%d hits=%d tot=%d", target, d->iNext ? 1 : 0, DiagIpiHits, A64_DoorbellIrqTotal);
+			}
+		}
+	KPrintf("SMPDIAG done (fails tracked: TGIPI any stillQueued)");
+	}
+
 void __finish()
 	{
 	// where the time went: every headline that lasted >= 2 s (the last one runs until now)
@@ -573,6 +655,22 @@ void __finish()
 		A64_DebugPuts(" "); A64_DebugPuts(FailSites[i].iMsg);
 		A64_DebugPuts("  ("); A64_DebugPuts(FailSites[i].iCase[0] ? FailSites[i].iCase : FailSites[i].iTest); A64_DebugPuts(")\n");
 		}
+	// SMP summary block at the very end of the console (which now holds here): one photo proves online CPU count,
+	// per-CPU tick liveness (each core's own timer frame or doorbell kick), doorbell IRQ delivery and NS timer permissions.
+	A64_DebugPuts("\nSMP SUMMARY online CPUs="); PutDec(NKern::NumberOfCpus());
+	A64_DebugPuts(" ticks:");
+	for (TInt i = 0; i < NKern::NumberOfCpus() && i < KMaxCpus; ++i)
+		{ A64_DebugPuts(" c"); PutDec(i); A64_DebugPuts("="); PutDec(CpuTicks[i]); }
+	A64_DebugPuts("\nMMIO NS timer frames mask="); A64_DebugHex(A64_MmioTimerNsMask);
+	A64_DebugPuts(" doorbellIRQs="); PutDec(A64_DoorbellIrqTotal); A64_DebugPuts("\n");
+	A64_DebugPuts("CNTACR0..6:");
+	for (TInt i = 0; i < 7; ++i)
+		{
+		A64_DebugPuts(" ");
+		for (TInt sh = 8; sh >= 0; sh -= 4)
+			A64_DebugPutc("0123456789abcdef"[(A64_CntAcrDump[i] >> sh) & 0xF]);
+		}
+	A64_DebugPuts("\n");
 	StallDumped = 3;						// the hold below is quiet on purpose: no stall dumps over the summary
 	// the phone keeps the summary on screen until the user powers it off (a 2-minute hold lost an overnight run);
 	// shortcut: a static screen for hours on an OLED, add a dim/blank timer if this becomes routine
