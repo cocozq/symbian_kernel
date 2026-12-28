@@ -74,7 +74,13 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x0c175000, 0x00001000, 1 },		// P4: BLSP1 QUP1 I2C (physical keyboard STMPE at 0x40)
 	{ 0x0c178000, 0x00001000, 1 },		// P4: BLSP1 QUP4 I2C (screen touch Synaptics RMI4 at 0x70)
 	{ 0x03100000, 0x00200000, 1 },		// P4: TLMM SOUTH tile (gpio2/3 QUP1 SDA/SCL, gpio42 keyboard vdd)
-	{ 0x03900000, 0x00100000, 1 },		// P4: TLMM NORTH tile (gpio13/14/15/61/67; GPIO 53 panel reset intentionally unused)
+	{ 0x03900000, 0x00100000, 1 },		// P4: TLMM NORTH tile (gpio13/14/15/61/67 + microSD CD gpio54 read-only; GPIO 53 panel reset never touched)
+	{ 0x0c084000, 0x00001000, 1 },		// microSD slot SDHCI (sdhci@c084000, mmc1) -- READ-ONLY driver only; internal eMMC 0x0c0c4000 NEVER mapped
+	{ 0x0800f000, 0x00001000, 1 },		// SPMI PMIC arbiter core (battery read-only FG telemetry; ee0 observer EXT_READL only)
+	{ 0x09400000, 0x00020000, 1 },		// SPMI observer channels 0..511 (read-only EXT_READL; no channel write pages mapped)
+	{ 0x0a800000, 0x00100000, 1 },		// USB3 DWC3 core + QSCRATCH (+0xf8800): ssusb@a800000 HS CDC-ACM monitor only
+	{ 0x0c012000, 0x00001000, 1 },		// QUSB2 HS PHY (qusb@c012000, qusb2phy rev1) for USB CDC-ACM monitor
+	{ 0x01fcb000, 0x00001000, 1 },		// TCSR USB digital clamp tcsr_clamp_dig_n_1p8 (0x01fcb24c, cleared for USB device mode)
 };
 const int A64_IoRegionCount = sizeof(A64_IoRegions) / sizeof(A64_IoRegions[0]);
 
@@ -385,6 +391,13 @@ extern "C" int A64_ConsoleShown() { return gConsoleOn; }
 // links; full kernel links athena_qup.o's strong definition and overrides it cleanly.
 extern "C" __attribute__((weak)) void AthenaQupEnsureStatusTimer(void) {}
 
+extern "C" int A64_P4OverlayOff =
+#ifdef A64_P4_OVERLAY_OFF
+	1;				// clean full-screen UI build (neoui): skip P4 status strip, indicator box and red touch trace
+#else
+	0;
+#endif
+
 static char gP4Cache[12][KCols + 1];
 static TUint32 gP4Color[12];
 static int gP4Used[12];
@@ -397,6 +410,8 @@ static void P4DrawRow(int aSlot)
 
 extern "C" void A64_P4Status(int aSlot, const char* aText, unsigned aColor)
 	{
+	if (A64_P4OverlayOff)
+		return;							// also skips starting the 300 ms status redraw timer
 	if (aSlot < 0 || aSlot >= 12)
 		return;
 	char tmp[KCols + 1];
@@ -423,6 +438,8 @@ extern "C" void A64_P4Status(int aSlot, const char* aText, unsigned aColor)
 
 extern "C" void A64_P4RedrawStatus()
 	{
+	if (A64_P4OverlayOff)
+		return;
 	for (int s = 0; s < 12; ++s)
 		if (gP4Used[s])
 			P4DrawRow(s);
@@ -441,17 +458,87 @@ extern "C" void A64_Restart(int)
 	for (;;) __asm__ __volatile__("wfi");
 	}
 
-// Called by NKern::NotifyCrash right after "*** CRASH" and before its wfi loop: make sure row 0 and pins show the halt.
+int A64Log_Read(unsigned long& aPos, unsigned char* aBuf, int aMax);	// a64_dbgmon.cpp: TUint32 is unsigned long
+
+namespace
+	{
+	void CrashPutStr(char* b, int& p, const char* s)
+		{
+		while (*s && p < KCols) b[p++] = *s++;
+		b[p] = 0;
+		}
+	void CrashPutHex(char* b, int& p, TUint32 v, int digits)
+		{
+		for (int i = digits - 1; i >= 0 && p < KCols; --i)
+			b[p++] = "0123456789abcdef"[(v >> (4 * i)) & 0xf];
+		b[p] = 0;
+		}
+	void CrashDrawRow(int aRow, const char* s, TUint32 bg)
+		{
+		if (aRow < 0 || aRow >= KRows) return;
+		int i = 0;
+		for (; s[i] && i < KCols; ++i) DrawGlyph(i, aRow, s[i], 0xFFFFFFFF, bg);
+		for (; i < KCols; ++i) DrawGlyph(i, aRow, ' ', 0xFFFFFFFF, bg);
+		}
+	}
+
+// Called by NKern::NotifyCrash and A::StartCrashDebugger (both disable interrupts and halt right after). On clean-screen
+// builds (gConsoleOn == 0) A64_DebugPutc returns early, so a FAULT: line never reaches EkernSummaryLine/gFaultFlag.
+// Draw real ESR/FAR/ELR plus the last 20 lines of the A64Log kernel log ring directly onto framebuffer rows 0..23.
 extern "C" void A64_CrashReset()
 	{
-	if (!gStatusByTest)
+	if (gStatusByTest)
+		return;
+	static char hdr[80], lines[20][KCols + 1], chunk[1024];
+	TUint64 esr = SYSREG(esr_el1), far = SYSREG(far_el1), elr = SYSREG(elr_el1), spsr = SYSREG(spsr_el1);
+	gFaultFlag = 1;
+	int p = 0;
+	CrashPutStr(hdr, p, " CRASH DUMP: clean-screen kernel halt (see ESR/FAR/log below)");
+	CrashDrawRow(0, hdr, 0xFF8B0000);
+
+	p = 0; CrashPutStr(hdr, p, "ESR="); CrashPutHex(hdr, p, (TUint32)esr, 8);
+	CrashPutStr(hdr, p, " EC="); CrashPutHex(hdr, p, (TUint32)((esr >> 26) & 0x3f), 2);
+	CrashPutStr(hdr, p, " SPSR="); CrashPutHex(hdr, p, (TUint32)spsr, 8);
+	CrashDrawRow(1, hdr, 0xFF600000);
+
+	p = 0; CrashPutStr(hdr, p, "FAR lo="); CrashPutHex(hdr, p, (TUint32)far, 8);
+	CrashPutStr(hdr, p, " hi="); CrashPutHex(hdr, p, (TUint32)(far >> 32), 4);
+	CrashPutStr(hdr, p, "  ELR lo="); CrashPutHex(hdr, p, (TUint32)elr, 8);
+	CrashPutStr(hdr, p, " hi="); CrashPutHex(hdr, p, (TUint32)(elr >> 32), 4);
+	CrashDrawRow(2, hdr, 0xFF600000);
+
+	for (int i = 0; i < 20; ++i) lines[i][0] = 0;
+	unsigned long pos = 0;
+	int total = 0;
+	for (;;)
 		{
-		if (!gFaultFlag)
+		int n = A64Log_Read(pos, (unsigned char*)chunk, (int)sizeof(chunk));
+		if (n <= 0) break;
+		int st = 0;
+		for (int k = 0; k <= n; ++k)
 			{
-			gFaultFlag = 1;
-			SetPinSlot(7, "*** CRASH halted CPU 0 in NotifyCrash (no FAULT line)", 0xFF8B0000);
+			if (k == n || chunk[k] == '\n')
+				{
+				while (st < k && (chunk[st] == '\r' || chunk[st] < 32)) ++st;
+				if (k > st)
+					{
+					int slot = (int)(total % 20), m = 0;
+					for (int j = st; j < k && m < KCols; ++j)
+						if (chunk[j] >= 32 && chunk[j] < 127) lines[slot][m++] = chunk[j];
+					lines[slot][m] = 0;
+					if (m > 0) ++total;
+					}
+				st = k + 1;
+				}
 			}
-		RedrawAllEkernPins();
+		}
+	p = 0; CrashPutStr(hdr, p, "Last kernel log lines (A64Log ring):");
+	CrashDrawRow(3, hdr, 0xFF103060);
+	int count = total < 20 ? (int)total : 20;
+	for (int i = 0; i < count; ++i)
+		{
+		int slot = (int)((total - count + i) % 20);
+		CrashDrawRow(4 + i, lines[slot], i == count - 1 ? 0xFF700000 : 0xFF101010);
 		}
 	}
 

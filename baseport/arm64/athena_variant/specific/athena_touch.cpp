@@ -257,9 +257,13 @@ namespace
 	TInt TraceX[KTraceMax], TraceY[KTraceMax], TraceHead = 0, TraceCnt = 0;
 	TUint8 TraceBreak[KTraceMax];			// 1 = start of a new stroke (do not connect to previous point)
 
+	extern "C" int A64_P4OverlayOff;		// athena.cpp: non-0 skips all P4 on-screen diagnostics drawing
+
 	void TouchDrawBox(TBool aDown)
 		{
 		TouchBoxDown = aDown;
+		if (A64_P4OverlayOff)
+			return;
 		volatile TUint32* fb = (volatile TUint32*)A64_Io(A64_FbPhys);
 		if (!fb)
 			return;
@@ -295,6 +299,8 @@ namespace
 	// 5px-wide bright red Bresenham line segment (draws one 5x5 dot when endpoints coincide).
 	void TouchDrawSegRaw(TInt aX0, TInt aY0, TInt aX1, TInt aY1)
 		{
+		if (A64_P4OverlayOff)
+			return;
 		volatile TUint32* fb = (volatile TUint32*)A64_Io(A64_FbPhys);
 		if (!fb)
 			return;
