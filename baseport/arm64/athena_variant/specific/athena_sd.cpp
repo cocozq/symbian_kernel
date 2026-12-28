@@ -10,8 +10,8 @@
 //  - Does NOT define A64BlkDev_Init / A64BlkDev_Write: weak A64BlkDev_Init stays KErrNotSupported so local drive 0
 //    stays IRAM C: (a64_media.cpp). Results go to the kernel log ring and the HAL 0x4e19 device registry ("sd"),
 //    viewable on screen in neoui's Dev tools (no P4 overlay needed).
-//  - Does NOT write SPMI/PMIC registers, touch GPIO 53, or remap/reconfigure pinctrl pins. Card power rails are
-//    only inspected via SDHCI PresentState/PowerControl; if rails are off, identification simply times out cleanly.
+//  - Does NOT write SPMI/PMIC registers or touch GPIO 53. Power VDD/VDD-IO are voted only via RPM GLINK LDOB5/LDOB2
+//    (in athena_rpm.cpp, no PMIC writes); QDSD SDC2 pull/drive control reg is set per DTB sdc2_*_on.
 
 #include <kernel/kern_priv.h>
 #include <kernel/cache.h>
@@ -19,12 +19,17 @@
 #include "board.h"
 #include "a64_device.h"
 
+TInt AthenaRpm_SdPowerVote();
+
 namespace
 	{
 	const TUint32 KHc = 0x0c084000;								// microSD ONLY (internal eMMC is 0x0c0c4000)
 	const TUint32 KGcc = 0x00100000;
 	const TUint32 KGccSdcc2AppsCbcr = 0x14004, KGccSdcc2AhbCbcr = 0x14008, KGccSdcc2Rcg = 0x14010;
 	const TUint32 KCardDetGpioIo = 0x03936004;					// TLMM NORTH 0x03900000 + 54*0x1000 + 4 (input bit 0; read-only)
+	const TUint32 KQdsdSdc2Ctl = 0x0399b000;						// TLMM NORTH + QDSD sdc2 ctl_reg 0x9b000 (mainline pinctrl-sdm660.c SDC_QDSD_PINGROUP)
+	const TUint32 KQdsdSdc2OnMask = 0x0000dfffu;					// sdc2_clk pull[15:14],drv[8:6]; cmd pull[12:11],drv[5:3]; data pull[10:9],drv[2:0] (bit13 untouched)
+	const TUint32 KQdsdSdc2OnVal = 0x00001fe4u;						// DTB sdc2_*_on: clk bias-disable drv16mA(7); cmd/data bias-pull-up(3) drv10mA(4)
 
 	enum
 		{
@@ -32,6 +37,7 @@ namespace
 		EPresentState = 0x24, EHostCtrl1 = 0x28, EClockCtrl = 0x2c, EIntStatus = 0x30, EIntStatusEn = 0x34,
 		ECaps = 0x40, EPowerCtrl = 0x29, ETimeoutCtrl = 0x2e, EHostCtrl2 = 0x3e, EAdmaError = 0x54, EAdmaAddr = 0x58,
 		EDllConfig = 0x200, EVendorSpec = 0x20c, EPwrStatus = 0x240, EPwrMask = 0x244, EPwrClear = 0x248, EPwrCtl = 0x24c,
+		EVendorSpec3 = 0x250,
 		ESlotVersion = 0xfc,
 		};
 	enum { EPsCmdInhibit = 1 << 0, EPsDatInhibit = 1 << 1, EPsCardPresent = 1 << 16 };
@@ -114,33 +120,43 @@ namespace
 		}
 
 	// msm raises pwr interrupt for bus/IO power changes; in polled mode mask its IRQ (EPwrMask) and ack status here
-	// (sdhci-msm.c sdhci_msm_pwr_irq: EPwrClear = st, EPwrCtl = BUS_SUCCESS | IO_SUCCESS for the bits present). This
-	// only completes the SDHCI host's internal handshake; it does NOT write any PMIC/RPM register.
-	void PwrAck()
+	// per sdhci-msm.c sdhci_msm_handle_pwr_irq + check_power_status: wait for EPwrStatus, clear with retry-until-clear,
+	// ack BUS_SUCCESS (1) for bus bits and IO_SUCCESS (4) for IO bits (BUS_ON also sets io_level=REQ_IO_HIGH in Linux),
+	// and for REQ_IO_HIGH clear CORE_IO_PAD_PWR_SWITCH (3.0 V pads) with CORE_IO_PAD_PWR_SWITCH_EN set.
+	// Only completes the SDHCI host's internal handshake; never writes any PMIC/RPM register.
+	TUint32 PwrAck()
 		{
-		TUint32 st = R(EPwrStatus);
-		for (TInt i = 0; i < 20000 && !st; ++i)
-			{
-			st = R(EPwrStatus);
-			if (st) break;
-			}
+		TUint32 st = R(EPwrStatus) & 0xfu;
+		for (TInt i = 0; i < KSpin && !st; ++i)
+			st = R(EPwrStatus) & 0xfu;
+		TUint32 io = (st & 0xcu) | ((st & 2u) ? 4u : 0u);
+		TUint32 ack = ((st & 3u) ? 1u : 0u) | (io ? 4u : 0u);
 		if (st)
 			{
-			R(EPwrClear) = st & 0xf;
-			Dmb();
-			R(EPwrCtl) = ((st & 3) ? 1u : 0) | ((st & 0xc) ? 4u : 0);
-			Dmb();
+			for (TInt r = 0; r < 10 && (R(EPwrStatus) & st); ++r)
+				{
+				R(EPwrClear) = st;
+				Dmb();
+				}
 			}
+		R(EPwrCtl) = ack;
+		Dmb();
+		// sdhci-msm.c handle_pwr_irq only touches CORE_IO_PAD_PWR_SWITCH bits 15/16 when caps_0 has CORE_VOLT_SUPPORT
+		// (bits 25|26 = 0x06000000); KEY2 caps_0=0x3029c8b2 has neither set, so Linux leaves both bits untouched.
+		(void)io;
+		return st | (ack << 16);
 		}
 
-	// SDHCI card clock: core clock from RCG at XO 19.2 MHz / (2 * aDiv), aDiv 0 = undivided 19.2 MHz (qcom_sdhci.cpp)
+	// Qualcomm __sdhci_msm_set_clock: "MSM controller does not use internal divider" — always writes divider 0
+	// into CLOCK_CONTROL and enables INT_EN then CARD_EN; the target card clock is set in GCC SDCC2 RCG instead.
 	void SdClock(TUint aDiv)
 		{
+		(void)aDiv;
 		Set(EClockCtrl, 16, 0);
-		Set(EClockCtrl, 16, ((aDiv & 0xff) << 8) | ((aDiv >> 8) << 6) | 1);
+		Set(EClockCtrl, 16, 1u);								// SDHCI_CLOCK_INT_EN
 		for (TInt i = 0; i < KSpin && !(Get(EClockCtrl, 16) & 2); ++i)
 			{}
-		Set(EClockCtrl, 16, Get(EClockCtrl, 16) | 4);
+		Set(EClockCtrl, 16, 1u | 4u);							// INT_EN | SDHCI_CLOCK_CARD_EN (reads back 0x7)
 		}
 
 	// Enable SDCC2 GCC clocks FIRST (AHB interface clock before touching any SDHCI MMIO register at 0x0c084xxx: reading
@@ -153,11 +169,22 @@ namespace
 		for (TInt i = 0; i < KSpin && (Gcc(KGccSdcc2AhbCbcr) & (1u << 31)); ++i)
 			{}
 		TBool ahbOn = !(Gcc(KGccSdcc2AhbCbcr) & (1u << 31));
-		Gcc(KGccSdcc2Rcg + 4) = 1u;							// CFG_RCGR: src 0 XO (19.2 MHz), pre_div encoded 1 (= /1)
-		Gcc(KGccSdcc2Rcg) = (Gcc(KGccSdcc2Rcg) | 1u) & ~(1u << 31);	// CMD_UPDATE, clear ROOT_OFF
+		// GCC sdcc2_apps_clk_src = 400 kHz from XO exactly as Linux clk_rcg2_configure + LOS live clk_print_regs:
+		// ftbl_sdcc2_apps_clk_src F(400000, P_XO, 12, 1, 4) -> reg pre_div = 2*12-1 = 0x17, MODE=DUAL_EDGE (2<<12),
+		// src_sel=0 (XO), M=1, N=~(n-m)=~(4-1)=0xfc, D=~4=0xfb (mnd_width=8); 19.2MHz*2/(0x17+1)*(1/4) = 400 kHz.
+		// Verified on LOS while SD active: CMD_RCGR=0, CFG_RCGR=0x2017, M=1, N=0xfc, D=0xfb, sdcc2_apps=400000 Hz.
+		Gcc(KGccSdcc2Rcg + 4) = (Gcc(KGccSdcc2Rcg + 4) & ~0x33ffu) | 0x2017u;
+		Gcc(KGccSdcc2Rcg + 8) = (Gcc(KGccSdcc2Rcg + 8) & ~0xffu) | 1u;
+		Gcc(KGccSdcc2Rcg + 0xc) = (Gcc(KGccSdcc2Rcg + 0xc) & ~0xffu) | 0xfcu;
+		Gcc(KGccSdcc2Rcg + 0x10) = (Gcc(KGccSdcc2Rcg + 0x10) & ~0xffu) | 0xfbu;
+		Dmb();
+		Gcc(KGccSdcc2Rcg) = (Gcc(KGccSdcc2Rcg) & ~(1u << 31)) | 1u;	// CMD_UPDATE, clear ROOT_OFF
 		Dmb();
 		for (TInt i = 0; i < KSpin && (Gcc(KGccSdcc2Rcg) & 1u); ++i)
 			{}
+		Say("rcg cmd=%08x cfg=%08x m=%08x n=%08x d=%08x",
+			(unsigned)Gcc(KGccSdcc2Rcg), (unsigned)Gcc(KGccSdcc2Rcg + 4), (unsigned)Gcc(KGccSdcc2Rcg + 8),
+			(unsigned)Gcc(KGccSdcc2Rcg + 0xc), (unsigned)Gcc(KGccSdcc2Rcg + 0x10));
 		Gcc(KGccSdcc2AppsCbcr) = Gcc(KGccSdcc2AppsCbcr) | 1u;
 		Dmb();
 		for (TInt i = 0; i < KSpin && (Gcc(KGccSdcc2AppsCbcr) & (1u << 31)); ++i)
@@ -203,7 +230,16 @@ namespace
 		R(EModeCommand) = (aIndex << 24) | (aFlags << 16) | aMode;
 		TInt r = WaitInt(EIntCmd);
 		if (r != KErrNone)
+			{
+			static TInt sFailLogs = 0;
+			if (sFailLogs < 8)
+				{
+				++sFailLogs;
+				Say("cmd%u fail r=%d st=%08x ps=%08x mc=%08x r0=%08x", (unsigned)aIndex, (int)r,
+					(unsigned)R(EIntStatus), (unsigned)R(EPresentState), (unsigned)R(EModeCommand), (unsigned)R(EResponse0));
+				}
 			ResetLines();
+			}
 		return r;
 		}
 
@@ -315,6 +351,16 @@ namespace
 		SetStage("step1: GPIO54 CD + SDCC2 clocks", KErrNone);
 		Gpio54Ctl = *(volatile TUint32*)A64_Io(KCardDetGpioIo - 4);		// GPIO 54 TLMM_CFG (TLMM always clocked; read-only)
 		Gpio54Val = *(volatile TUint32*)A64_Io(KCardDetGpioIo);			// GPIO 54 TLMM_INOUT bit 0 (read-only)
+		// TLMM/QDSD pin pull/drive config for SDC2 per DTB pinctrl-0 (sdc2_clk_on, sdc2_cmd_on, sdc2_data_on).
+		// After k2fb handover QDSD reg 0x0399b000 reads 0x00000bdb (CMD/DAT pull-down=1, drv=3), which holds the
+		// CMD line low (PresentState CMD_LVL=0) and makes CMD8 fail with END_BIT+INDEX error. Linux sets these
+		// same fields via sdhci-msm.c pinctrl_select_state("active") -> msm_config_group_set().
+		volatile TUint32* qdsd = (volatile TUint32*)A64_Io(KQdsdSdc2Ctl);
+		TUint32 qBefore = *qdsd;
+		*qdsd = (qBefore & ~KQdsdSdc2OnMask) | (KQdsdSdc2OnVal & KQdsdSdc2OnMask);
+		Dmb();
+		NKern::Sleep(NKern::TimerTicks(2));							// pull-up settle on CMD/DAT lines
+		Say("qdsd sdc2 %08x -> %08x", (unsigned)qBefore, (unsigned)*qdsd);		// do NOT touch SDHCI MMIO before ClocksOn()
 		TBool clkOk = ClocksOn();
 		Say("gpio54 ctl=%08x in=%u", Gpio54Ctl, Gpio54Val & 1u);
 		Say("clk ok=%d apps=%08x ahb=%08x", (TInt)clkOk, Gcc(KGccSdcc2AppsCbcr), Gcc(KGccSdcc2AhbCbcr));
@@ -351,31 +397,36 @@ namespace
 			SetStage("bounce DMA alloc failed", KErrNoMemory);
 			return;
 			}
-		SetStage("step4: host reset + 3.3V power + clk", KErrNone);
+		SetStage("step4: host reset + 3.0V power + clk", KErrNone);
 
-		// Host controller reset and legacy 3.3 V identification setup (sdhci-msm.c probe + qcom_sdhci.cpp Reinit).
+		// Host controller reset and legacy 3.0 V identification setup (sdhci-msm.c probe + qcom_sdhci.cpp Reinit).
 		R(EPwrMask) = 0xf;
 		Set(EClockCtrl + 3, 8, 0x01);							// SOFTWARE_RESET_ALL
 		for (TInt i = 0; i < KSpin && (Get(EClockCtrl + 3, 8) & 1); ++i)
 			{}
-		PwrAck();
-		R(EVendorSpec) = 0xa1c;								// Linux CORE_VENDOR_SPEC_POR_VAL (no 1.8V IO_PAD_PWR_SWITCH bit 16)
-		R(EVendorSpec) &= ~(1u << 1);							// clear CORE_CLK_PWRSAVE so clock is not auto-gated at 400 kHz
+		TUint32 ackReset = PwrAck();
+		// CORE_VENDOR_SPEC_POR_VAL (0xa9c, sdhci-msm.c) already has CORE_HC_MCLK_SEL_DFLT (2<<8) and bit15/16 clear;
+		// msm_hc_select_default also clears CORE_PWRSAVE_DLL (bit3) in core_vendor_spec3 (0x250).
+		R(EVendorSpec) = 0xa9c;
+		R(EVendorSpec3) = R(EVendorSpec3) & ~(1u << 3);
+		Dmb();
 		R(EDllConfig) = R(EDllConfig) | (1u << 30) | (1u << 29);	// DLL_RST | DLL_PDN: DLL off below 100 MHz (sdhci-msm.c)
-		Set(EHostCtrl2, 16, Get(EHostCtrl2, 16) & ~7u);			// UHS mode = 0 (legacy SDR)
+		Set(EHostCtrl2, 16, Get(EHostCtrl2, 16) & ~7u);			// UHS mode = 0 (legacy SDR, 1.8V enable bit3 = 0)
 		R(EIntStatusEn) = 0xffff003f;							// status bits visible, interrupt signals off (polling)
 		R(EPwrMask) = 0xf;
 
-		// 3.3 V bus power on (sdhci.h: SDHCI_POWER_330 0x0e | SDHCI_POWER_ON 0x01 = 0x0f), not 1.8 V.
-		Set(EPowerCtrl, 8, 0x0f);
-		PwrAck();
-		SdClock(24);										// 19.2 MHz / (2*24) = 400 kHz identification clock
+		// 3.0 V bus power on: DTB rail is 2960000 uV -> MMC_VDD_29_30 -> SDHCI_POWER_300 (0x0c) | POWER_ON (1) = 0x0d
+		// (sdhci.c sdhci_get_vdd_value; 0x0f selects 3.3V which is not advertised in caps). No 1.8 V switch.
+		Set(EPowerCtrl, 8, 0x0d);
+		TUint32 ackPwrOn = PwrAck();
+		SdClock(0);										// divider 0: RCG already at 400 kHz (sdhci_msm_set_clock)
 		Set(ETimeoutCtrl, 8, 0x0e);
 		Set(EHostCtrl1, 8, 0x10);							// 1-bit bus, DMA select = ADMA2 32-bit (2 << 3)
 		Set(EClockCtrl + 3, 8, 0x04);							// reset DAT lines after bus power settle
 		NKern::Sleep(NKern::TimerTicks(20));
 
-		Say("pwr-on ps=%08x clk=%04x", R(EPresentState), Get(EClockCtrl, 16));
+		Say("pwr-on ps=%08x clk=%04x ackR=%x ackP=%x vs=%08x", R(EPresentState), Get(EClockCtrl, 16),
+			(unsigned)ackReset, (unsigned)ackPwrOn, (unsigned)R(EVendorSpec));
 
 		Command(0, 0, 0);										// GO_IDLE_STATE (no response)
 		NKern::Sleep(NKern::TimerTicks(2));
@@ -388,26 +439,41 @@ namespace
 		if (r8 != KErrNone)
 			{
 			SdState = EStatePowerOrBus;
-			SetStage("CMD8 fail (SD VDD L5/L2 likely off; 0 PMIC wr)", r8);
-			Say("CMD8 fail -> stop (no PMIC write)");
+			SetStage("CMD8 fail after L5/L2 RPM vote", r8);
+			Say("CMD8 fail -> stop (read-only; no PMIC/SD write)");
 			return;
 			}
 
 		// ACMD41 with HCS=1 (SDHC/SDXC block addressing), voltage window 2.7-3.6 V, S18R=0 (no 1.8V switch).
+		// Timing per Linux sd_ops.c: SD_APP_OP_COND_PERIOD_US = 10 ms between polls, 2000 ms overall budget.
 		TBool ready = EFalse;
-		for (TInt i = 0; i < 1000 && !ready; ++i)
+		TInt lastC55 = KErrNone, lastC41 = KErrNone;
+		for (TInt i = 0; i < 200 && !ready; ++i)
 			{
-			TInt c55 = Command(55, 0, ERespR1);					// APP_CMD (RCA=0 during identification)
-			if (c55 == KErrNone && Command(41, 0x40ff8000u, ERespR3) == KErrNone)
+			lastC55 = Command(55, 0, ERespR1);					// APP_CMD (RCA=0 during identification)
+			TUint32 c55r0 = lastC55 == KErrNone ? R(EResponse0) : 0;
+			lastC41 = KErrNotReady;
+			if (lastC55 == KErrNone)
 				{
-				Ocr = R(EResponse0);
-				if (Ocr & 0x80000000u)
-					ready = ETrue;
+				lastC41 = Command(41, 0x40ff8000u, ERespR3);
+				if (lastC41 == KErrNone)
+					{
+					Ocr = R(EResponse0);
+					if (Ocr & 0x80000000u)
+						ready = ETrue;
+					}
 				}
 			if (!ready)
-				NKern::Sleep(NKern::TimerTicks(2));
+				{
+				if (i < 4 || (i % 50) == 0)
+					Say("acmd41 i=%d c55=%d r1=%08x c41=%d ocr=%08x", i, lastC55, c55r0, lastC41, Ocr);
+				// If CMD55 itself stops responding after failed ACMD41, stop early rather than spin 200x.
+				if (i >= 3 && lastC55 != KErrNone)
+					break;
+				NKern::Sleep(NKern::TimerTicks(10));
+				}
 			}
-		Say("ACMD41 ready=%d ocr=%08x", (TInt)ready, Ocr);
+		Say("ACMD41 ready=%d ocr=%08x last c55=%d c41=%d", (TInt)ready, Ocr, lastC55, lastC41);
 		if (!ready || !(Ocr & 0x40000000u))					// reject non-ready or SDSC (CCS=0): first stage is SDHC/SDXC only
 			{
 			SdState = EStateUnsupported;
@@ -430,7 +496,7 @@ namespace
 		Rca = R(EResponse0) >> 16;
 		if (!Rca) Rca = 1;
 
-		// Raise to 19.2 MHz legacy 1-bit default speed (still 1-bit, 3.3V, DLL off, <= 25 MHz default speed).
+		// Keep 400 kHz RCG / divider-0 legacy 1-bit clock for CMD9/7/51/17/18 (safe at identification clock; no tuning/UHS).
 		SdClock(0);
 		TInt r9 = Command(9, Rca << 16, ERespR2);				// SEND_CSD
 		if (r9 != KErrNone)
@@ -549,6 +615,9 @@ namespace
 	TInt SdProbeThread(TAny*)
 		{
 		NKern::Sleep(NKern::TimerTicks(2500));					// let kernel threads/timers settle after extension init
+		TInt rRpm = AthenaRpm_SdPowerVote();			// R9: GLINK native open rpm_requests + ldob5/ldob2 2.96 V active votes
+		Say("RPM SD rail vote r=%d", rRpm);
+		NKern::Sleep(NKern::TimerTicks(150));			// VDD/VDD-IO ramp and card power-up settle before CMD0
 		Probe();
 		return KErrNone;
 		}

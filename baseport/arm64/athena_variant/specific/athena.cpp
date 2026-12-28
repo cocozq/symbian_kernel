@@ -67,6 +67,8 @@ unsigned int A64_CpuMpidr(int aCpu)
 // low-4GB / non-RAM address space; only the framebuffer carve-out lies in RAM and is DTB reserved anyway.
 const SA64IoRegion A64_IoRegions[] = {
 	{ 0x17a00000, 0x00200000, 1 },		// GICv3 distributor + redistributors (0x17a00000..0x17c00000)
+	{ 0x00778000, 0x00007000, 1 },		// qcom,rpm-msg-ram (RPM GLINK FIFOs + TOC at 0x77ef00)
+	{ 0x17911000, 0x00001000, 1 },		// APCS HMSS global (0x17911008 kick reg = BIT(0))
 	{ 0x9d400000, 0x01000000, 2 },		// splash framebuffer: first 16 MB of cont_splash (one 4320 x 1620 B frame = 0x6ac800 B)
 	{ 0x17817000, 0x00001000, 1 },		// APSS watchdog (mapped for read-only identification; not armed here)
 	{ 0x17920000, 0x00010000, 1 },		// arm,armv7-timer-mem control + frame 0 (MMIO timer SPI tick, NS EL1 reachable)
