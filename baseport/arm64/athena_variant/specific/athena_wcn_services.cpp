@@ -2369,6 +2369,7 @@ TInt AthenaRpm_IpaVote();
 namespace IpaV26
 	{
 	const TUint32 KIpaBase = 0x147c0000u, KIpaMapSize = 0x10000u;	// 0x14780000 + IPA_REG_BASE_OFST_v2_6L (0x40000)
+	const TUint32 KBamBase = 0x14784000u, KBamMapSize = 0x27000u;	// DTB bam-base <0x14784000 0x26934>
 	const TUint32 KOffVersion = 0x34, KOffCompCfg = 0x38, KOffSwReset = 0x3c, KOffBamCnfg = 0x7c, KOffBcr = 0x5b0;
 	const TUint32 KOffSramFirst = 0x5000u;
 	const TUint32 KCanary = 0xdeadbeefu;
@@ -2381,10 +2382,12 @@ namespace IpaV26
 	const TUint32 KWanConsEp = 5u;
 
 	TBool gHwUp = EFalse;
+	TBool gBamUp = EFalse;
 	TBool gModemUp = EFalse, gInitDriverAck = EFalse, gModemReadyInd = EFalse, gIndReg = EFalse, gCompleteSent = EFalse;
 	TUint32 gModemNode = 0, gModemPort = 0;
 	TUint16 gTxn = 0;
 	DPlatChunkHw* gChunk = NULL;
+	DPlatChunkHw* gBamChunk = NULL;
 
 	inline volatile TUint32& Reg(TUint8* aBase, TUint32 aOff) { return *(volatile TUint32*)(aBase + aOff); }
 
@@ -2429,6 +2432,25 @@ namespace IpaV26
 		gHwUp = ETrue;
 		Kern::Printf("[ipa26] IPA v2.6L UP! ver=0x%08x bam_cnfg=0x%08x bcr=0x%08x (12 SRAM canaries written)",
 			(unsigned)verPre, (unsigned)Reg(base, KOffBamCnfg), (unsigned)Reg(base, KOffBcr));
+
+		// T4b-1: read-only BAM v1.7 probe at DTB bam-base (0x14784000)
+		NKern::ThreadEnterCS();
+		TInt br = DPlatChunkHw::New(gBamChunk, KBamBase, KBamMapSize, EMapAttrSupRw | EMapAttrFullyBlocking);
+		NKern::ThreadLeaveCS();
+		if (br == KErrNone && gBamChunk)
+			{
+			TUint8* bam = (TUint8*)gBamChunk->LinearAddress();
+			TUint32 bCtrl = Reg(bam, 0x00), bRev = Reg(bam, 0x04), bNp = Reg(bam, 0x3c), bCnfg = Reg(bam, 0x7c);
+			TUint32 p2 = Reg(bam, 0x13000 + 2 * 0x1000), p3 = Reg(bam, 0x13000 + 3 * 0x1000);
+			TUint32 p4 = Reg(bam, 0x13000 + 4 * 0x1000), p5 = Reg(bam, 0x13000 + 5 * 0x1000);
+			gBamUp = (bRev != 0);
+			Kern::Printf("[ipa26-bam] ctrl=0x%08x rev=0x%08x num_pipes=0x%08x cnfg=0x%08x",
+				(unsigned)bCtrl, (unsigned)bRev, (unsigned)bNp, (unsigned)bCnfg);
+			Kern::Printf("[ipa26-bam] p_ctrl[2..5]=%08x %08x %08x %08x",
+				(unsigned)p2, (unsigned)p3, (unsigned)p4, (unsigned)p5);
+			}
+		else
+			Kern::Printf("[ipa26-bam] map 0x%x+%x failed r=%d", (unsigned)KBamBase, (unsigned)KBamMapSize, br);
 		}
 
 	void SendInitDriver(TWcnQrtrSendFn aSend)
@@ -2510,6 +2532,28 @@ namespace IpaV26
 	}
 
 void AthenaIpa_HwInit() { IpaV26::InitHw(); }
+
+// T4b-1: Export 0x4e2b CellLink ABI (matching sdm670_assp/qcom_ipa.cpp Ipa_CellLinkHal).
+// op 1 (status) reports DataReady=0 until T4b-2 BAM TX/RX pipes are armed, keeping NEONET/MODEMD safe.
+TInt Ipa_CellLinkHal(TAny* a1, TAny* a2)
+	{
+	TInt op = (TInt)(TLinAddr)a1;
+	DThread* t = &Kern::CurrentThread();
+	if (op == 1)
+		{
+		TUint8 b[24];
+		memclr(b, sizeof(b));
+		b[0] = 0;				// DataReady (0 until BAM TX/RX pipes armed)
+		b[1] = 0;				// Started
+		b[2] = 0;				// Mux
+		b[3] = 1;				// layout version 1
+		TInt max = Kern::ThreadGetDesMaxLength(t, a2);
+		if (max < 4)
+			return KErrArgument;
+		return Kern::ThreadDesWrite(t, a2, TPtrC8(b, Min(max, (TInt)sizeof(b))), 0, KChunkShiftBy0, NULL);
+		}
+	return KErrNotReady;
+	}
 
 // ------------------------------------------------------------------ Phase T1: Read-only Telephony QMI probe (DMS/UIM/NAS/PDC)
 // Reuses reference/neohw crates/modem QMI service IDs/ports and KEY2 VoLTE PDC doc (service 0x24 GET_SELECTED).
