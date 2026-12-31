@@ -590,8 +590,23 @@ namespace
 		TInt idx = (TInt)(TLinAddr)aTag;
 		if (idx < 0 || idx > 1 || !aData || aLen <= 0 || aLen > KAdspMaxBytes)
 			return;
-		if (++sCnt[idx] <= 8)
-			Kern::Printf("[adsp-rx] ch=%s #%u len=%d", idx ? "apr" : "ipcrtr", (unsigned)sCnt[idx], aLen);
+		if (++sCnt[idx] <= 32)
+			{
+			if (idx == 1 && aLen >= 20)
+				{
+				TUint32 op = (TUint32)aData[16] | ((TUint32)aData[17] << 8) | ((TUint32)aData[18] << 16) | ((TUint32)aData[19] << 24);
+				if (op == 0x110e8u && aLen >= 28)
+					{
+					TUint32 co = (TUint32)aData[20] | ((TUint32)aData[21] << 8) | ((TUint32)aData[22] << 16) | ((TUint32)aData[23] << 24);
+					TUint32 st = (TUint32)aData[24] | ((TUint32)aData[25] << 8) | ((TUint32)aData[26] << 16) | ((TUint32)aData[27] << 24);
+					Kern::Printf("[adsp-rx] ch=apr #%u len=%d op=0x%x(cmd=0x%x st=%u)", (unsigned)sCnt[idx], aLen, (unsigned)op, (unsigned)co, (unsigned)st);
+					}
+				else
+					Kern::Printf("[adsp-rx] ch=apr #%u len=%d op=0x%x", (unsigned)sCnt[idx], aLen, (unsigned)op);
+				}
+			else
+				Kern::Printf("[adsp-rx] ch=%s #%u len=%d", idx ? "apr" : "ipcrtr", (unsigned)sCnt[idx], aLen);
+			}
 		NKern::FMWait(&gAdspLock);
 		SAdspRing& ring = gAdspRings[idx];
 		TInt next = (ring.iHead + 1) % KAdspSlots;
@@ -1308,8 +1323,16 @@ TInt WcnAdsp_ChanSend(TInt aChan, const TUint8* aData, TInt aLen)
 	if (aChan == 2)
 		{
 		static TUint32 sAprTx = 0;
-		if (++sAprTx <= 12)
-			Kern::Printf("[adsp-tx] ch=apr #%u len=%d", (unsigned)sAprTx, aLen);
+		if (++sAprTx <= 32)
+			{
+			if (aLen >= 20)
+				{
+				TUint32 op = (TUint32)aData[16] | ((TUint32)aData[17] << 8) | ((TUint32)aData[18] << 16) | ((TUint32)aData[19] << 24);
+				Kern::Printf("[adsp-tx] ch=apr #%u len=%d op=0x%x", (unsigned)sAprTx, aLen, (unsigned)op);
+				}
+			else
+				Kern::Printf("[adsp-tx] ch=apr #%u len=%d", (unsigned)sAprTx, aLen);
+			}
 		}
 	return Glink_Send(ch, aData, aLen);
 	}

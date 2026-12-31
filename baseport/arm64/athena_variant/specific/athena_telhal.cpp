@@ -165,9 +165,182 @@ namespace
 	static SAudioPub gAudioPubs[KAudioPubs];
 	static DMutex* gAudioLock;
 	static NFastMutex gAudioInit;
+	static DMutex* gAudioI2cLock;
+	static NFastMutex gAudioI2cInit;
+	static TBool gAudioSmmu;
 	static TBool gAudioRun, gAudioMute;
 	static TInt gAudioRoute = 1, gAudioVol = 7;
 	static TUint32 gAudioOps;
+
+	// ---- T3k: lpass_q6_smmu@05100000 S1-bypass for ADSP ASM DMA (msm-audio.dtsi iommus = <&lpass_q6_smmu 1>).
+	// Unmapped, stream 1 faults on the first ASM_WRITE and freezes the entire SoC (identical to Pixel 3a 0x1801).
+	const TUint32 KAudioStream = 1u;
+	const TUint32 KLpassSmmuBase = 0x05100000u;
+	const TUint32 KLpassSmmuWin = 0x00040000u;
+	const TUint32 KGccLpassGdsc = 0x0017d034u;			// msm-gdsc-660.dtsi gdsc_hlos1_vote_lpass_adsp
+	const TUint32 KGccLpassSmmuClk = 0x0017d014u;		// gcc-sdm660.c hlos1_vote_lpass_adsp_smmu_clk
+
+	static const TUint32 KLpassImplDef[][2] =
+		{
+		{ 0x6000, 0x2378 }, { 0x6060, 0x1055 }, { 0x6070, 0xe0 }, { 0x6074, 0xe0 },
+		{ 0x6078, 0xe0 }, { 0x607c, 0xe0 }, { 0x60f0, 0xc0 }, { 0x60f4, 0xc8 },
+		{ 0x60f8, 0xd0 }, { 0x60fc, 0xd8 }, { 0x6170, 0x0 }, { 0x6174, 0x30 },
+		{ 0x6178, 0x60 }, { 0x617c, 0x90 }, { 0x6270, 0x0 }, { 0x6274, 0x2 },
+		{ 0x6278, 0x4 }, { 0x627c, 0x6 }, { 0x62f0, 0x8 }, { 0x62f4, 0xe },
+		{ 0x62f8, 0x14 }, { 0x62fc, 0x1a }, { 0x6370, 0x20 }, { 0x6374, 0x40 },
+		{ 0x6378, 0x60 }, { 0x637c, 0x80 }, { 0x6784, 0x0 }, { 0x678c, 0x10 },
+		{ 0x67a0, 0x0 }, { 0x67a4, 0x0 }, { 0x67a8, 0x20 }, { 0x67b0, 0x0 },
+		{ 0x67b4, 0x8 }, { 0x67b8, 0xc8 }, { 0x67d0, 0x4 }, { 0x67dc, 0x8 },
+		{ 0x67e0, 0x8 }, { 0x6800, 0x6 }, { 0x6900, 0x3ff }, { 0x6924, 0x202 },
+		{ 0x6928, 0x10a00 }, { 0x6930, 0x500 }, { 0x6960, 0xffffffff }, { 0x6b64, 0x121151 },
+		{ 0x6b68, 0xea800080 }, { 0x6c00, 0x0 }, { 0x6c04, 0x0 }, { 0x6c08, 0x0 },
+		{ 0x6c0c, 0x0 }, { 0x6c10, 0x1 }, { 0x6c14, 0x1 }, { 0x6c18, 0x1 },
+		{ 0x6c1c, 0x1 }, { 0x6c20, 0x2 }, { 0x6c24, 0x2 }, { 0x6c28, 0x2 },
+		{ 0x6c2c, 0x2 }, { 0x6c30, 0x3 }, { 0x6c34, 0x3 }, { 0x6c38, 0x3 },
+		{ 0x6c3c, 0x3 },
+		};
+
+	static TUint32 gLpassTrapEsr, gLpassTrapFar, gLpassTrapElr;
+	static void LpassSmmuTrap(TExcTrap* aTrap, DThread*, TAny*)
+		{
+		TUint64 esr = 0, far = 0, elr = 0;
+		__asm__ __volatile__("mrs %0, esr_el1" : "=r"(esr));
+		__asm__ __volatile__("mrs %0, far_el1" : "=r"(far));
+		__asm__ __volatile__("mrs %0, elr_el1" : "=r"(elr));
+		gLpassTrapEsr = (TUint32)esr;
+		gLpassTrapFar = (TUint32)far;
+		gLpassTrapElr = (TUint32)elr;
+		aTrap->Exception(-9502);
+		}
+
+	static inline volatile TUint32& LpassG0(TUint32 aOff) { return *(volatile TUint32*)A64_Io(KLpassSmmuBase + aOff); }
+	static inline volatile TUint32& LpassG1(TUint32 aPage, TUint32 aOff) { return *(volatile TUint32*)A64_Io(KLpassSmmuBase + aPage + aOff); }
+	static inline volatile TUint32& LpassCB(TUint32 aPage, TInt aCb, TUint32 aOff)
+		{ return *(volatile TUint32*)A64_Io(KLpassSmmuBase + (KLpassSmmuWin >> 1) + aCb * aPage + aOff); }
+
+	static TInt LpassSmmuRouteBody(TUint32 aId, TUint32 aMask)
+		{
+		TUint32 cr0 = LpassG0(0x000);
+		TUint32 idr0 = LpassG0(0x020);
+		TUint32 idr1 = LpassG0(0x024);
+		TUint32 idr2 = LpassG0(0x028);
+		TUint32 gfsr = LpassG0(0x048);
+		TUint32 page = (idr1 >> 31) ? 0x10000u : 0x1000u;
+		TInt smrs = (TInt)(idr0 & 0xffu);
+		TInt cbs = (TInt)(idr1 & 0xffu);
+		Kern::Printf("[lsmu] @%08x cr0=%08x idr0=%08x idr1=%08x idr2=%08x gfsr=%08x page=%x smrs=%d cbs=%d",
+			(unsigned)KLpassSmmuBase, (unsigned)cr0, (unsigned)idr0, (unsigned)idr1, (unsigned)idr2,
+			(unsigned)gfsr, (unsigned)page, smrs, cbs);
+		if (!idr0 || !idr1 || page < 0x1000u || smrs <= 0 || cbs <= 0)
+			return KErrNotReady;
+		if (2u * page > (KLpassSmmuWin >> 1) || (TUint64)(KLpassSmmuWin >> 1) + (TUint64)cbs * page > KLpassSmmuWin)
+			return KErrNotSupported;
+
+		// Clear stale global fault status if any.
+		if (gfsr)
+			LpassG0(0x048) = gfsr;
+
+		// Log existing valid SMRs and find a free slot + free CB.
+		TUint64 usedCb = 0;
+		TInt slot = -1, freeSlot = -1;
+		for (TInt n = 0; n < smrs; ++n)
+			{
+			TUint32 smr = LpassG0(0x800u + 4u * n);
+			TUint32 s2cr = LpassG0(0xc00u + 4u * n);
+			if (smr >> 31)
+				{
+				Kern::Printf("[lsmu] existing SMR[%d]=%08x S2CR=%08x", n, (unsigned)smr, (unsigned)s2cr);
+				if (((s2cr >> 16) & 3u) == 0 && (s2cr & 0x3fu) < 64u)
+					usedCb |= 1ull << (s2cr & 0x3fu);
+				if (((smr >> 16) & 0x7fffu) == (aMask & 0x7fffu) && (smr & 0x7fffu) == (aId & 0x7fffu))
+					slot = n;
+				}
+			else if (freeSlot < 0)
+				freeSlot = n;
+			}
+		TInt chosen = (slot >= 0) ? slot : freeSlot;
+		if (chosen < 0)
+			return KErrOverflow;
+
+		// Program attach-impl-defs from msm-arm-smmu-impl-defs-660.dtsi (required on uninitialised SMMUv2).
+		const TInt nImpl = (TInt)(sizeof(KLpassImplDef) / sizeof(KLpassImplDef[0]));
+		for (TInt i = 0; i < nImpl; ++i)
+			LpassG0(KLpassImplDef[i][0]) = KLpassImplDef[i][1];
+		__asm__ __volatile__("dmb sy" ::: "memory");
+
+		TInt cb = -1;
+		for (TInt c = cbs - 1; c >= 0; --c)
+			if (!((usedCb >> c) & 1ull))
+				{ cb = c; break; }
+		if (cb < 0)
+			return KErrOverflow;
+
+		// Program S1-bypass context bank (identical to anoc2_smmu athena_wlan_smmu.cpp).
+		LpassCB(page, cb, 0x000) = 0;								// SCTLR = 0
+		LpassG1(page, 0x800u + 4u * cb) = 1u;						// CBA2R RW64 = 1
+		const TUint32 KCbarBypass = (1u << 16) | (3u << 8) | (0xfu << 12);
+		LpassG1(page, 0x000u + 4u * cb) = KCbarBypass | (TUint32)(cb + 2);
+		LpassCB(page, cb, 0x020) = 0;								// TTBR0
+		LpassCB(page, cb, 0x024) = (TUint32)(cb + 1) << 16;			// TTBR0_HI (ASID)
+		LpassCB(page, cb, 0x028) = 0;								// TTBR1
+		LpassCB(page, cb, 0x02c) = (TUint32)(cb + 1) << 16;			// TTBR1_HI (ASID)
+		LpassCB(page, cb, 0x030) = 0;								// TTBCR
+		LpassCB(page, cb, 0x010) = 0;								// TTBCR2
+		LpassCB(page, cb, 0x038) = 0;								// MAIR0
+		LpassCB(page, cb, 0x03c) = 0;								// MAIR1
+		LpassCB(page, cb, 0x004) = 0x70000000u;						// ACTLR_QCOM OSH|ISH|NSH
+		LpassCB(page, cb, 0x008) = 1u;								// RESUME_TERMINATE
+		LpassCB(page, cb, 0x058) = 0xffffffffu;						// FSR clear
+		LpassCB(page, cb, 0x618) = 0;								// TLBIALL
+		LpassCB(page, cb, 0x7f0) = 0;								// TLBSYNC
+		for (TInt i = 0; (LpassCB(page, cb, 0x7f4) & 1u) && i < 100000; ++i)
+			Kern::NanoWait(1000);
+		LpassCB(page, cb, 0x000) = 0x1000u | 0x20u | 0x6u;			// SCTLR: M=0 (S1 bypass), S1_ASIDPNE, CFRE, EAE
+		__asm__ __volatile__("dmb sy" ::: "memory");
+
+		TUint32 wantSmr = (1u << 31) | ((aMask & 0x7fffu) << 16) | (aId & 0x7fffu);
+		TUint32 wantS2cr = (TUint32)cb;								// TYPE = TRANS (0)
+		LpassG0(0xc00u + 4u * chosen) = wantS2cr;
+		__asm__ __volatile__("dmb sy" ::: "memory");
+		LpassG0(0x800u + 4u * chosen) = wantSmr;
+		__asm__ __volatile__("dmb sy" ::: "memory");
+
+		TUint32 rbSmr = LpassG0(0x800u + 4u * chosen);
+		TUint32 rbS2cr = LpassG0(0xc00u + 4u * chosen);
+		Kern::Printf("[lsmu] route stream %x (reused=%d) -> SMR[%d] cb=%d: smr=%08x s2cr=%08x cbar=%08x sctlr=%08x",
+			(unsigned)aId, slot >= 0 ? 1 : 0, chosen, cb,
+			(unsigned)rbSmr, (unsigned)rbS2cr,
+			(unsigned)LpassG1(page, 0x000u + 4u * cb),
+			(unsigned)LpassCB(page, cb, 0x000));
+		if (rbSmr != wantSmr || (rbS2cr & 0xffu) != (TUint32)cb || ((rbS2cr >> 16) & 3u) != 0)
+			return KErrGeneral;
+		return KErrNone;
+		}
+
+	static TInt LpassSmmu_IdentityMap(TUint32 aId, TUint32 aMask)
+		{
+		// Vote gdsc_hlos1_vote_lpass_adsp and hlos1_vote_lpass_adsp_smmu_clk before touching 0x05100000.
+		volatile TUint32& gdsc = *(volatile TUint32*)A64_Io(KGccLpassGdsc);
+		gdsc &= ~1u;												// clear SW_COLLAPSE
+		for (TInt i = 0; !(gdsc & (1u << 31)) && i < 5000; ++i)
+			Kern::NanoWait(1000);
+		volatile TUint32& clk = *(volatile TUint32*)A64_Io(KGccLpassSmmuClk);
+		clk |= 1u;													// enable hlos1_vote_lpass_adsp_smmu_clk
+		for (TInt i = 0; (clk & (1u << 31)) && i < 5000; ++i)
+			Kern::NanoWait(1000);
+		__asm__ __volatile__("dmb sy" ::: "memory");
+		Kern::Printf("[lsmu] clk/gdsc voted: gdsc=%08x clk=%08x", (unsigned)gdsc, (unsigned)clk);
+
+		TInt r = KErrNone;
+		XTRAP(r, LpassSmmuTrap, r = LpassSmmuRouteBody(aId, aMask));
+		if (r == -9502)
+			{
+			Kern::Printf("[lsmu] TRAP esr=%08x far=%08x elr=%08x",
+				(unsigned)gLpassTrapEsr, (unsigned)gLpassTrapFar, (unsigned)gLpassTrapElr);
+			return KErrNotReady;
+			}
+		return r;
+		}
 
 	static TBool AudioBusyAt(TUint32 aOff, TUint32 aLen)
 		{
@@ -182,8 +355,14 @@ namespace
 
 	static TInt AudioMem(SIo& aIo)
 		{
-		if (aIo.iA == 0)
+		if (aIo.iA == 0 && A64Mutex_Init(gAudioI2cLock, gAudioI2cInit, _L("AudioI2c"), KMutexOrdGeneral0) == KErrNone)
+			{
+			NKern::ThreadEnterCS();
+			Kern::MutexWait(*gAudioI2cLock);
 			ProbeKey2Audio();
+			Kern::MutexSignal(*gAudioI2cLock);
+			NKern::ThreadLeaveCS();
+			}
 		TInt r = A64Mutex_Init(gAudioLock, gAudioInit, _L("AudioMem"), KMutexOrdGeneral0);
 		if (r != KErrNone)
 			return r;
@@ -218,6 +397,12 @@ namespace
 						(unsigned)gAudioPhys, (unsigned)KAudioBytes);
 					}
 				}
+			}
+		if (r == KErrNone && gAudioChunk && !gAudioSmmu && aIo.iA == 0)
+			{
+			r = LpassSmmu_IdentityMap(KAudioStream, 0);
+			gAudioSmmu = (r == KErrNone);
+			Kern::Printf("[audio] ADSP stream %u through lpass_q6_smmu -> %d", (unsigned)KAudioStream, r);
 			}
 		if (r == KErrNone && !gAudioChunk)
 			r = KErrNotReady;
@@ -301,18 +486,24 @@ namespace
 		gAudioProbed = ETrue;
 		TInt pr = AthenaRpm_AudioPowerVote();
 		Kern::Printf("[audio] AthenaRpm_AudioPowerVote(pm660_l13 1.8V) -> %d", pr);
-		// Configure LPI TLMM (0x15070000) ter_mi2s pins gpio4(CLK), 5(WS), 6(SD0), 7(SD1) -> func4, drv 8.
+		// Configure LPI TLMM (0x15070000) ter_mi2s pins using KEY2 pinctrl-lpi.c lpi_offset[]:
+		//   gpio4 (CLK) = 0x3000, gpio5 (WS) = 0x3010, gpio6 (SD0) = 0x4000, gpio7 (SD1) = 0x4010.
+		//   (NOT pin * 0x1000! That bug missed gpio4/5 completely.)
 		TLinAddr lpi = A64_Io(0x15070000u);
 		if (lpi)
 			{
-			for (TUint32 pin = 4; pin <= 7; ++pin)
+			static const TUint32 KTerOff[4] = { 0x3000u, 0x3010u, 0x4000u, 0x4010u };
+			for (TUint32 i = 0; i < 4; ++i)
 				{
-				volatile TUint32& ctl = *(volatile TUint32*)(lpi + pin * 0x1000u);
-				ctl = (ctl & ~0x1ffu) | (4u << 2) | (3u << 6);
+				volatile TUint32& ctl = *(volatile TUint32*)(lpi + KTerOff[i]);
+				ctl = (ctl & ~0x3ffu) | (4u << 2) | (3u << 6);
 				}
 			__asm__ __volatile__("dmb sy" ::: "memory");
-			Kern::Printf("[audio] LPI ter_mi2s gpio4..7 muxed func4 drv8 (ctl4=0x%08x)",
-				(unsigned)*(volatile TUint32*)(lpi + 4u * 0x1000u));
+			Kern::Printf("[audio] LPI ter_mi2s gpio4..7 muxed func4 drv8 @3000/3010/4000/4010 (ctl4=0x%08x ctl5=0x%08x ctl6=0x%08x ctl7=0x%08x)",
+				(unsigned)*(volatile TUint32*)(lpi + 0x3000u),
+				(unsigned)*(volatile TUint32*)(lpi + 0x3010u),
+				(unsigned)*(volatile TUint32*)(lpi + 0x4000u),
+				(unsigned)*(volatile TUint32*)(lpi + 0x4010u));
 			}
 		NKern::Sleep(Max(1, NKern::TimerTicks(5)));
 		const unsigned int KQup6 = 0x0c1b6000u, KRcg = 0x28020u, KCbcr = 0x28008u;
@@ -354,15 +545,14 @@ namespace
 				int rr = AthenaQupWriteRead(KQup6, 0x34, &rg, 1, rv, 2);
 				Kern::Printf("[audio] TFA9892 reg 0x%02x -> r=%d val=0x%02x%02x", rg, rr, rv[0], rv[1]);
 				}
-			// Power up TFA9892 in DSP-bypass mode (mirroring fajita_audio.cpp TFA9894):
-			// clear PWDN (bit 0) and CFE (bit 9), set AMPE (bit 3) and SBSL (bit 6).
-			unsigned char r9[3] = { 0x09, 0x80, 0x48 };
+			// Keep TFA9892 powered down until AUDIOD starts TERTIARY_MI2S_RX BCLK (TfaSetPower(ETrue)).
+			unsigned char r9[3] = { 0x09, 0x80, 0x01 };
 			int wr = AthenaQupWrite(KQup6, 0x34, r9, 3);
 			unsigned char g9 = 0x09, v9[2] = { 0, 0 };
 			int rb = AthenaQupWriteRead(KQup6, 0x34, &g9, 1, v9, 2);
 			unsigned char g0 = 0x00, v0[2] = { 0, 0 };
 			int sb = AthenaQupWriteRead(KQup6, 0x34, &g0, 1, v0, 2);
-			Kern::Printf("[audio] TFA9892 bypass-on wr=%d reg09=0x%02x%02x(%d) status=0x%02x%02x(%d)",
+			Kern::Printf("[audio] TFA9892 standby wr=%d reg09=0x%02x%02x(%d) status=0x%02x%02x(%d)",
 				wr, v9[0], v9[1], rb, v0[0], v0[1], sb);
 			}
 		unsigned char reg0 = 0x00, cid = 0;
@@ -372,12 +562,75 @@ namespace
 
 	static void TfaSetPower(TBool aOn)
 		{
+		if (A64Mutex_Init(gAudioI2cLock, gAudioI2cInit, _L("AudioI2c"), KMutexOrdGeneral0) != KErrNone)
+			return;
+		NKern::ThreadEnterCS();
+		Kern::MutexWait(*gAudioI2cLock);
 		if (!gAudioProbed)
 			ProbeKey2Audio();
-		unsigned char r9[3] = { 0x09, 0x80, aOn ? (unsigned char)0x48 : (unsigned char)0x49 };
+		// TFA9892 SYS_CTRL (0x09):
+		//   bit0=PWDN, bit1=I2CR, bit2=CFE(DSP en), bit3=AMPE, bit4=DCA(DCDC), bit5=SBSL, bit6=AMPC(DSP owns amp),
+		//   bit7=DCDIS, bit15=MANSCONF.
+		// DSP-bypass ON: 0x8038 (PWDN=0, CFE=0, AMPE=1, DCA=1, SBSL=1, AMPC=0, DCDIS=0).
+		// Standby OFF:   0x8001 (PWDN=1).
+		unsigned char g0 = 0x00, pre0[2] = { 0, 0 }, post0[2] = { 0, 0 };
+		unsigned char g4 = 0x04, v4[2] = { 0, 0 }, g6 = 0x06, v6[2] = { 0, 0 };
+		unsigned char g9 = 0x09, v9[2] = { 0, 0 }, ga = 0x0a, va[2] = { 0, 0 };
+		if (aOn)
+			AthenaQupWriteRead(0x0c1b6000u, 0x34, &g0, 1, pre0, 2);
+		// TFA9892 I2SREG (0x04): default 0x888b has CHSA[7:6]=2 (route through CoolFlux DSP).
+		// In DSP-bypass mode, clear CHSA[7:6] -> 0 (direct Left I2S -> Class-D amp): 0x880b.
+		if (aOn)
+			{
+			unsigned char r4[3] = { 0x04, 0x88, 0x0b };
+			AthenaQupWrite(0x0c1b6000u, 0x34, r4, 3);
+			}
+		unsigned char r9[3] = { 0x09, 0x80, aOn ? (unsigned char)0x38 : (unsigned char)0x01 };
 		int wr = AthenaQupWrite(0x0c1b6000u, 0x34, r9, 3);
-		Kern::Printf("[audio] TFA9892@34 power=%d -> wr=%d (reg09=0x%02x%02x)",
-			(int)aOn, wr, r9[1], r9[2]);
+		if (aOn)
+			{
+			// Apply exact KEY2 pinctrl-lpi.c lpi_offset[] for ter_mi2s gpio4..7 (func4, drv8).
+			TLinAddr lpi = A64_Io(0x15070000u);
+			TUint32 lpiPre[4] = { 0, 0, 0, 0 }, clkT = 0, wsT = 0;
+			if (lpi)
+				{
+				static const TUint32 KTerOff[4] = { 0x3000u, 0x3010u, 0x4000u, 0x4010u };
+				for (TUint32 i = 0; i < 4; ++i)
+					{
+					volatile TUint32& ctl = *(volatile TUint32*)(lpi + KTerOff[i]);
+					lpiPre[i] = ctl;
+					ctl = (ctl & ~0x3ffu) | (4u << 2) | (3u << 6);
+					}
+				__asm__ __volatile__("dmb sy" ::: "memory");
+				volatile TUint32& val4 = *(volatile TUint32*)(lpi + 0x3004u);
+				volatile TUint32& val5 = *(volatile TUint32*)(lpi + 0x3014u);
+				TUint32 p4 = val4 & 1u, p5 = val5 & 1u;
+				for (TUint32 s = 0; s < 256; ++s)
+					{
+					TUint32 c4 = val4 & 1u, c5 = val5 & 1u;
+					if (c4 != p4) { ++clkT; p4 = c4; }
+					if (c5 != p5) { ++wsT; p5 = c5; }
+					Kern::NanoWait(500);
+					}
+				}
+			Kern::Printf("[audio] LPI ter_mi2s @3000/3010/4000/4010 pre=%03x/%03x/%03x/%03x clkT=%u wsT=%u",
+				(unsigned)lpiPre[0], (unsigned)lpiPre[1], (unsigned)lpiPre[2], (unsigned)lpiPre[3],
+				(unsigned)clkT, (unsigned)wsT);
+			NKern::Sleep(Max(1, NKern::TimerTicks(15)));
+			AthenaQupWriteRead(0x0c1b6000u, 0x34, &g0, 1, post0, 2);
+			AthenaQupWriteRead(0x0c1b6000u, 0x34, &g4, 1, v4, 2);
+			AthenaQupWriteRead(0x0c1b6000u, 0x34, &g6, 1, v6, 2);
+			AthenaQupWriteRead(0x0c1b6000u, 0x34, &g9, 1, v9, 2);
+			AthenaQupWriteRead(0x0c1b6000u, 0x34, &ga, 1, va, 2);
+			}
+		Kern::MutexSignal(*gAudioI2cLock);
+		NKern::ThreadLeaveCS();
+		if (aOn)
+			Kern::Printf("[audio] TFA9892@34 ON wr=%d pre0=%02x%02x post0=%02x%02x r4=%02x%02x r6=%02x%02x r9=%02x%02x ra=%02x%02x",
+				wr, pre0[0], pre0[1], post0[0], post0[1],
+				v4[0], v4[1], v6[0], v6[1], v9[0], v9[1], va[0], va[1]);
+		else
+			Kern::Printf("[audio] TFA9892@34 OFF wr=%d (reg09=0x%02x%02x)", wr, r9[1], r9[2]);
 		}
 
 	static TInt AudioControl(TUint32 aOp, TUint32 aArg)
