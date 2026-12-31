@@ -332,6 +332,16 @@ namespace
 		unsigned char reg3 = 0x03, rev[2] = { 0, 0 };
 		int tr = AthenaQupWriteRead(KQup6, 0x34, &reg3, 1, rev, 2);
 		Kern::Printf("[audio] TFA98xx@34 (rst=0) reg03 -> r=%d val=0x%02x%02x", tr, rev[0], rev[1]);
+		if (tr == EQupOk)
+			{
+			static const unsigned char KRegs[] = { 0x00, 0x01, 0x02, 0x04, 0x06, 0x07, 0x09, 0x0a };
+			for (unsigned int i = 0; i < sizeof(KRegs); ++i)
+				{
+				unsigned char rg = KRegs[i], rv[2] = { 0, 0 };
+				int rr = AthenaQupWriteRead(KQup6, 0x34, &rg, 1, rv, 2);
+				Kern::Printf("[audio] TFA9892 reg 0x%02x -> r=%d val=0x%02x%02x", rg, rr, rv[0], rv[1]);
+				}
+			}
 		unsigned char reg0 = 0x00, cid = 0;
 		int ar = AthenaQupWriteRead(KQup6, 0x10, &reg0, 1, &cid, 1);
 		Kern::Printf("[audio] AK4376@10 (pdn=1) reg00 -> r=%d val=0x%02x", ar, cid);
