@@ -307,16 +307,34 @@ namespace
 		Kern::Printf("[audio] i2c_6 (BLSP2 QUP2 0x%x) init -> %d", KQup6, bi);
 		if (bi != EQupOk)
 			return;
-		AthenaGpioWriteOut(48, 0);
-		NKern::Sleep(Max(1, NKern::TimerTicks(2)));
+		// TFA98xx reset-gpio (gpio48) is active-HIGH: pulse high to reset, then hold LOW to release.
 		AthenaGpioWriteOut(48, 1);
-		NKern::Sleep(Max(1, NKern::TimerTicks(5)));
+		NKern::Sleep(Max(1, NKern::TimerTicks(2)));
+		AthenaGpioWriteOut(48, 0);
+		// AK4376 dac-gpio (gpio27) PDN release: drive HIGH.
+		AthenaGpioWriteOut(27, 1);
+		NKern::Sleep(Max(1, NKern::TimerTicks(10)));
+		// Fast 7-bit scan of i2c_6 (0x08..0x77) to confirm every powered slave address.
+		TUint8 found[16];
+		TInt nFound = 0;
+		unsigned char z = 0x00, tmp = 0;
+		for (unsigned int addr = 0x08; addr <= 0x77; ++addr)
+			{
+			if (AthenaQupWriteRead(KQup6, addr, &z, 1, &tmp, 1) == EQupOk)
+				{
+				if (nFound < 16)
+					found[nFound] = (TUint8)addr;
+				++nFound;
+				Kern::Printf("[audio] i2c_6 ACK at 0x%02x (reg00=0x%02x)", addr, tmp);
+				}
+			}
+		Kern::Printf("[audio] i2c_6 scan done: %d device(s) ACKed", nFound);
 		unsigned char reg3 = 0x03, rev[2] = { 0, 0 };
 		int tr = AthenaQupWriteRead(KQup6, 0x34, &reg3, 1, rev, 2);
-		Kern::Printf("[audio] TFA98xx@34 reg03 -> r=%d val=0x%02x%02x", tr, rev[0], rev[1]);
+		Kern::Printf("[audio] TFA98xx@34 (rst=0) reg03 -> r=%d val=0x%02x%02x", tr, rev[0], rev[1]);
 		unsigned char reg0 = 0x00, cid = 0;
 		int ar = AthenaQupWriteRead(KQup6, 0x10, &reg0, 1, &cid, 1);
-		Kern::Printf("[audio] AK4376@10 reg00 -> r=%d val=0x%02x", ar, cid);
+		Kern::Printf("[audio] AK4376@10 (pdn=1) reg00 -> r=%d val=0x%02x", ar, cid);
 		}
 
 	static TInt AudioControl(TUint32 aOp, TUint32 aArg)
