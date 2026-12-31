@@ -1,0 +1,841 @@
+// SPDX-License-Identifier: Apache-2.0
+// athena_wcn_bringup.cpp -- R18: MSS PIL self-auth boot + modem GLINK (IPCRTR) + minimal QRTR router.
+// W0 milestone: bring the modem subsystem up with OEM KEY2 self-auth PIL sequence, bring up GLINK on the
+// modem SMEM edge (items 478/479/480, APCS kick bit 15), open IPCRTR, speak QRTR HELLO / announce / RESUME_TX /
+// NEW_LOOKUP, and log the modem's NEW_SERVER announcements (especially WLFW service 69).
+// Hard rules preserved:
+//   - Never touch internal eMMC or write microSD (firmware read-only via WcnFw_*).
+//   - Never read/alloc/write SMEM item 134 (KEY2 SMEM_ID_VENDOR0 IMEI record).
+//   - No SPMI writes; all RPM votes go through the RPM GLINK KVP channel in athena_rpm.cpp.
+//   - No SPI/SGI/CE IRQs; GLINK uses 1 ms timer + DFC polling. QRTR packets go out via Glink_TrySend from our
+//     supervisor thread ONLY (never from the GLINK DFC RX callback, which only enqueues into RAM rings).
+
+#include <kernel/kern_priv.h>
+#include "board.h"
+#include "../../sdm670_assp/qcom_smem.h"
+#include "../../sdm670_assp/qcom_smp2p.h"
+#include "athena_glink.h"
+#include "athena_wcn_services.h"
+
+TInt AthenaMss_BootModem();
+TInt AthenaRpm_MssReleaseProxy();
+TBool AthenaSd_IsReady();
+TInt AthenaSd_Set25MHz();
+TInt WcnFw_Mount();
+TInt WcnFw_Find(const char* aName, TUint64& aSize);
+TInt WcnFw_ReadAt(TUint32 aIdx, TUint64 aOffset, TUint32 aLen, TUint8* aBuf);
+
+namespace
+	{
+	struct TFixture
+		{
+		const char* iName;
+		TUint64 iSize;
+		TUint32 iFnv0;
+		TUint32 iFnv510;
+		TUint32 iFnv4090;
+		};
+
+	const TFixture KFixtures[] =
+		{
+		{ "mba.mbn",       242352,  0x3c340534u, 0x69691905u, 0x65bf10feu },
+		{ "modem.mdt",       8412, 0x3c340534u, 0x396fd579u, 0xde641f7bu },
+		{ "wlanmdsp.mbn", 3859580, 0x3c340534u, 0x69691905u, 0x65bf10feu },
+		{ "bdwlan.bin",     19152, 0x6d1be1aau, 0x69691905u, 0x69691905u },
+		};
+	TUint8 gProbe[16] __attribute__((aligned(16)));
+	TUint32 gTrapEsr, gTrapFar, gTrapElr;
+
+	void Dmb() { __asm__ __volatile__("dmb sy" ::: "memory"); }
+
+	TUint32 Fnv16(const TUint8* aData)
+		{
+		TUint32 h = 0x811c9dc5u;
+		for (TInt i = 0; i < 16; ++i)
+			{
+			h ^= aData[i];
+			h *= 16777619u;
+			}
+		return h;
+		}
+
+	TUint32 ReadLe32(const TUint8* aData)
+		{
+		return (TUint32)aData[0] | ((TUint32)aData[1] << 8) |
+			((TUint32)aData[2] << 16) | ((TUint32)aData[3] << 24);
+		}
+
+	void WriteLe32(TUint8* aData, TUint32 aVal)
+		{
+		aData[0] = (TUint8)aVal;
+		aData[1] = (TUint8)(aVal >> 8);
+		aData[2] = (TUint8)(aVal >> 16);
+		aData[3] = (TUint8)(aVal >> 24);
+		}
+
+	TInt CheckFixture(const TFixture& aFixture)
+		{
+		TUint64 size = 0;
+		TInt idx = WcnFw_Find(aFixture.iName, size);
+		if (idx < 0)
+			{
+			Kern::Printf("[wcn] fw find %s err=%d", aFixture.iName, idx);
+			return idx;
+			}
+		if (size != aFixture.iSize)
+			{
+			Kern::Printf("[wcn] fw size %s got=%u expected=%u", aFixture.iName,
+				(unsigned)size, (unsigned)aFixture.iSize);
+			return KErrCorrupt;
+			}
+
+		const TUint64 offsets[3] = { 0, 510, 4090 };
+		const TUint32 expected[3] = { aFixture.iFnv0, aFixture.iFnv510, aFixture.iFnv4090 };
+		for (TInt i = 0; i < 3; ++i)
+			{
+			TInt r = WcnFw_ReadAt((TUint32)idx, offsets[i], sizeof(gProbe), gProbe);
+			if (r != KErrNone)
+				{
+				Kern::Printf("[wcn] fw read %s off=%u err=%d", aFixture.iName, (unsigned)offsets[i], r);
+				return r;
+				}
+			if (Fnv16(gProbe) != expected[i])
+				{
+				Kern::Printf("[wcn] fw mismatch %s off=%u", aFixture.iName, (unsigned)offsets[i]);
+				return KErrCorrupt;
+				}
+			}
+		Kern::Printf("[wcn] fw file %s size=%u windows=3 PASS", aFixture.iName, (unsigned)size);
+		return KErrNone;
+		}
+
+	// ---- Minimal QRTR router (wire format and behaviour mirror reference/neohw/crates/qrtr + hub) ----
+	enum
+		{
+		KQrtrNode = 1, KQrtrModemNode = 0,
+		KQrtrTypeData = 1, KQrtrTypeHello = 2, KQrtrTypeBye = 3, KQrtrTypeNewServer = 4,
+		KQrtrTypeDelServer = 5, KQrtrTypeDelClient = 6, KQrtrTypeResumeTx = 7, KQrtrTypeNewLookup = 10
+		};
+	const TUint32 KQrtrPortCtrl = 0xfffffffeu, KQrtrNodeBcast = 0xffffffffu;
+
+	struct SService { TUint32 iService, iVersion, iInstance, iPort; };
+	// RMTFS (14, v1, i0, port 0x10), Locator (64, v1, i1, port 0x11), TFTP (4096, v1, i0, port 0x12),
+	// MEMSHARE/DHMS (52/0x34, v1, i1, port 0x13) on linux,cma 0xf7400000,
+	// DIAG (4097/0x1001, raw instance 0/2/4 in LOW byte per diagfwd_socket.c: MODEM_CNTL=0, MODEM_DATA=2, MODEM_DCI=4)
+	const SService KServices[] =
+		{
+		{ 14,   1, 0, 0x10 },
+		{ 64,   1, 1, 0x11 },
+		{ 4096, 1, 0, 0x12 },
+		{ 52,   1, 1, 0x13 },
+		{ 4097, 0, 0, 0x14 },
+		{ 4097, 2, 0, 0x15 },
+		{ 4097, 4, 0, 0x16 },
+		};
+	const TInt KNumServices = sizeof(KServices) / sizeof(KServices[0]);
+
+	// GLINK allows a message up to 0x2000 (8192 B) in a single (possibly multi-chunk) intent. Locator/RMTFS/WLFW
+	// replies are small, but modem TFTP WRQ DATA blocks can be ~7.7 KB, so RX slots and TX packets carry 8 KB.
+	const TInt KRxSlots = 32, KRxMaxBytes = 8192;
+	const TInt KTxSlots = 64, KTxMaxBytes = 8256;
+	const TInt KMaxQrtrWire = 8192;						// Glink_Send / Glink_TrySend hard cap (0x2000)
+
+	TUint8 gRxRing[KRxSlots][KRxMaxBytes];
+	TUint16 gRxSize[KRxSlots];
+	volatile TInt gRxHead = 0, gRxTail = 0;
+	TUint32 gRxDropped = 0;
+
+	TUint8 gTxRing[KTxSlots][KTxMaxBytes];
+	TUint16 gTxSize[KTxSlots];
+	TUint32 gTxHead = 0, gTxTail = 0;					// supervisor thread only
+	TUint32 gTxOkCount = 0, gTxDropCount = 0;
+	NFastMutex gQrtrLock;
+
+	volatile TInt gQrtrChan = 0;						// channel id (edge<<8 | lcid) once Glink_Open returns > 0
+
+	void QrtrRx(TAny*, const TUint8* aData, TInt aLen)
+		{
+		// Runs on the GLINK poll DFC context: never send, sleep or allocate here. Just enqueue for our thread.
+		if (!aData || aLen <= 0 || aLen > KRxMaxBytes)
+			{
+			++gRxDropped;
+			return;
+			}
+		NKern::FMWait(&gQrtrLock);
+		TInt next = (gRxHead + 1) % KRxSlots;
+		if (next == gRxTail)
+			{
+			++gRxDropped;
+			NKern::FMSignal(&gQrtrLock);
+			return;
+			}
+		memcpy(gRxRing[gRxHead], aData, aLen);
+		gRxSize[gRxHead] = (TUint16)aLen;
+		gRxHead = next;
+		NKern::FMSignal(&gQrtrLock);
+		}
+
+	inline TUint32 QrtrMonoMs()
+		{
+		return (TUint32)((TUint64)NKern::TickCount() * 1000ull / (TUint32)NKern::TimerTicks(1000));
+		}
+
+	void DumpPacketWords(const TUint8* aData, TInt aLen);
+
+	// Read-only crash / SMP2P monitor (never writes SMEM or kicks modem):
+	//   - modem inbound SMP2P SMEM item 428 (DTB /soc/qcom,smp2p-modem qcom,smem = <0x1b3, 0x1ac>, remote-pid = 1):
+	//     entry "wlan" u32 has bit0 = force-fatal-error, bit1 = early-crash-ind (icnss DTB interrupts 0 and 1).
+	//   - SMEM global item 421 = SMEM_SSR_REASON_MSS0 crash reason string (read by qcom_mss.cpp).
+	void SmemCrashPoll()
+		{
+		static TUint32 lastVals[16];
+		static char lastNames[16][17];
+		static TUint32 lastSsrHash = 0;
+		static TBool firstDone = EFalse;
+
+		TUint32 len = 0;
+		const TUint8* p = (const TUint8*)Smem_Get(KSmemHostModem, 435, &len);	// inbound from modem (KEY2 DTB qcom,smem=<435,428>)
+		if (!p || len < 40 || ReadLe32(p) != 0x504d5324u)
+			{
+			TUint32 glen = 0;
+			const TUint8* gp = (const TUint8*)Smem_Get(KSmemHostGlobal, 435, &glen);
+			if (gp && glen >= 40 && ReadLe32(gp) == 0x504d5324u)
+				{ p = gp; len = glen; }
+			else
+				{
+				static TBool logged435Miss = EFalse;
+				if (!logged435Miss)
+					{
+					logged435Miss = ETrue;
+					Kern::Printf("[smp2p] item 435 not found under modem/global (p=%d len=%u)", p ? 1 : 0, (unsigned)len);
+					}
+				}
+			}
+		if (p && len >= 40 && ReadLe32(p) == 0x504d5324u)
+			{
+			TUint32 valid = (TUint32)p[14] | ((TUint32)p[15] << 8);
+			if (valid > 16) valid = 16;
+			if (20 + valid * 20 <= len)
+				{
+				for (TUint32 i = 0; i < valid; ++i)
+					{
+					const TUint8* ent = p + 20 + i * 20;
+					char nm[17];
+					for (TInt k = 0; k < 16; ++k)
+						nm[k] = (ent[k] >= 32 && ent[k] < 127) ? (char)ent[k] : 0;
+					nm[16] = 0;
+					TUint32 val = ReadLe32(ent + 16);
+					TBool nameDiff = EFalse;
+					for (TInt k = 0; k < 17; ++k)
+						if (nm[k] != lastNames[i][k]) { nameDiff = ETrue; break; }
+					if (!firstDone || nameDiff || val != lastVals[i])
+						{
+						for (TInt k = 0; k < 17; ++k) lastNames[i][k] = nm[k];
+						lastVals[i] = val;
+						Kern::Printf("[smp2p] in435 entry[%u] \"%s\" val=0x%x (bit0_fatal=%u bit1_ready=%u bit2_handover=%u)",
+							(unsigned)i, nm[0] ? nm : "?", val, val & 1, (val >> 1) & 1, (val >> 2) & 1);
+						}
+					}
+				firstDone = ETrue;
+				}
+			}
+
+		TUint32 slen = 0;
+		const TUint8* ssr = (const TUint8*)Smem_Get(KSmemHostGlobal, 421, &slen);
+		if (ssr && slen > 0)
+			{
+			TUint32 h = 2166136261u, nz = 0;
+			TUint32 cap = Min(slen, (TUint32)192);
+			for (TUint32 i = 0; i < cap; ++i)
+				{
+				if (ssr[i]) ++nz;
+				h ^= ssr[i]; h *= 16777619u;
+				}
+			if (nz && h != lastSsrHash)
+				{
+				lastSsrHash = h;
+				char sb1[91], sb2[93];
+				for (TInt i = 0; i < 90; ++i)
+					{
+					TUint8 c = (i < (TInt)slen) ? ssr[i] : 0;
+					sb1[i] = (c >= 32 && c < 127) ? (char)c : 0;
+					if (!sb1[i]) { for (TInt j = i + 1; j < 90; ++j) sb1[j] = 0; break; }
+					}
+				sb1[90] = 0;
+				for (TInt i = 0; i < 91; ++i)
+					{
+					TUint32 idx = (TUint32)(90 + i);
+					TUint8 c = (idx < slen) ? ssr[idx] : 0;
+					sb2[i] = (c >= 32 && c < 127) ? (char)c : 0;
+					if (!sb2[i]) { for (TInt j = i + 1; j < 91; ++j) sb2[j] = 0; break; }
+					}
+				sb2[91] = 0; sb2[92] = 0;
+				Kern::Printf("[ssr] SMEM_SSR_REASON_MSS0 (item 421) non-empty [0..90): \"%s\"", sb1[0] ? sb1 : "(binary)");
+				if (sb2[0])
+					Kern::Printf("[ssr] SMEM_SSR_REASON_MSS0 cont [90..181): \"%s\"", sb2);
+				// Non-printable bytes (e.g. '\n' after "copy_engine.c:") cut the strings above; also dump
+				// a '.'-substituted continuous ASCII view and raw hex for [0..min(slen,192)) (read-only).
+				for (TInt part = 0; part < 2; ++part)
+					{
+					char asc[97];
+					for (TInt i = 0; i < 96; ++i)
+						{
+						TUint32 idx = (TUint32)(part * 96 + i);
+						TUint8 c = (idx < slen) ? ssr[idx] : 0;
+						asc[i] = (c >= 32 && c < 127) ? (char)c : '.';
+						}
+					asc[96] = 0;
+					Kern::Printf("[ssr] 421asc[%d..%d): %s", part * 96, part * 96 + 96, asc);
+					}
+				const char hexd[] = "0123456789abcdef";
+				for (TInt row = 0; row < 6; ++row)
+					{
+					TUint32 base = (TUint32)(row * 32);
+					char hl[104];
+					hl[0] = hexd[(base >> 4) & 0xf]; hl[1] = hexd[base & 0xf]; hl[2] = ':'; hl[3] = ' ';
+					for (TInt j = 0; j < 32; ++j)
+						{
+						TUint32 idx = base + (TUint32)j;
+						TUint8 c = (idx < slen) ? ssr[idx] : 0;
+						hl[4 + j * 3] = hexd[c >> 4];
+						hl[5 + j * 3] = hexd[c & 0xf];
+						hl[6 + j * 3] = ' ';
+						}
+					hl[4 + 32 * 3] = 0;
+					Kern::Printf("[ssr] 421hex %s", hl);
+					}
+				}
+			}
+		}
+
+	// General reliable QRTR v1 enqueue (TWcnQrtrSendFn). Supervisor thread only (all callers are on SmokeBody).
+	// Writes straight into the ring slot (no large stack frame); padded to 4-byte multiples like neohw wire::encode.
+	void QrtrSendRaw(TUint32 aTy, TUint32 aSrcPort, TUint32 aDstNode, TUint32 aDstPort,
+		const TUint8* aData, TInt aSize)
+		{
+		if (aSize < 0 || (aSize > 0 && !aData))
+			return;
+		TInt total = (32 + aSize + 3) & ~3;
+		if (total > KMaxQrtrWire || total > KTxMaxBytes)
+			{
+			++gTxDropCount;
+			Kern::Printf("[qrtr] oversized TX packet dropped: size=%d total=%d", aSize, total);
+			return;
+			}
+		TInt next = (gTxHead + 1) % KTxSlots;
+		if (next == gTxTail)
+			{
+			++gTxDropCount;
+			Kern::Printf("[qrtr] TX queue full: type %u dropped", (unsigned)aTy);
+			return;
+			}
+		TUint8* pkt = gTxRing[gTxHead];
+		// R19i: confirm_rx = 0 (neohw hub fixed 0; Linux qrtr.c only sets it at QRTR_TX_FLOW_LOW). R19r4 override reverted.
+		TUint32 confirm = 0;
+		TUint32 words[8] = { 1, aTy, KQrtrNode, aSrcPort, confirm, (TUint32)aSize, aDstNode, aDstPort };
+		for (TInt i = 0; i < 8; ++i)
+			WriteLe32(pkt + i * 4, words[i]);
+		if (aSize > 0)
+			memcpy(pkt + 32, aData, aSize);
+		for (TInt pad = 32 + aSize; pad < total; ++pad)
+			pkt[pad] = 0;
+		gTxSize[gTxHead] = (TUint16)total;
+		Kern::Printf("[qrtr] t=%ums TXQ ty=%u src=%u:%u dst=%u:%u size=%u wire=%d",
+			(unsigned)QrtrMonoMs(), (unsigned)aTy, (unsigned)KQrtrNode, (unsigned)aSrcPort, (unsigned)aDstNode,
+			(unsigned)aDstPort, (unsigned)aSize, (unsigned)total);
+		if (aTy == KQrtrTypeData && aSize > 0 && aSize <= 64)
+			DumpPacketWords(pkt + 32, aSize);
+		Dmb();
+		gTxHead = next;
+		}
+
+	// One non-blocking QRTR v1 send straight to GLINK (TWcnQrtrTryFn) for TFTP window pumping.
+	TUint8 gTryBuf[KMaxQrtrWire] __attribute__((aligned(4)));
+	TUint32 gTryOkCount = 0, gTryFailCount = 0;
+
+	TInt QrtrTryDirect(TUint32 aTy, TUint32 aSrcPort, TUint32 aDstNode, TUint32 aDstPort,
+		const TUint8* aData, TInt aSize)
+		{
+		TInt ch = gQrtrChan;
+		if (ch <= 0 || aSize < 0 || (aSize > 0 && !aData))
+			return KErrNotReady;
+		TInt total = (32 + aSize + 3) & ~3;
+		if (total > KMaxQrtrWire)
+			return KErrOverflow;
+		TUint32 confirm = 0;	// R19i: align with neohw / Linux below-watermark
+		TUint32 words[8] = { 1, aTy, KQrtrNode, aSrcPort, confirm, (TUint32)aSize, aDstNode, aDstPort };
+		for (TInt i = 0; i < 8; ++i)
+			WriteLe32(gTryBuf + i * 4, words[i]);
+		if (aSize > 0)
+			memcpy(gTryBuf + 32, aData, aSize);
+		for (TInt pad = 32 + aSize; pad < total; ++pad)
+			gTryBuf[pad] = 0;
+		TInt r = Glink_TrySend(ch, gTryBuf, total);
+		if (r == KErrNone) ++gTryOkCount; else ++gTryFailCount;
+		return r;
+		}
+
+	void QrtrEnqueue(TUint32 aTy, TUint32 aSrcPort, TUint32 aDstNode, TUint32 aDstPort,
+		const TUint32* aWords, TInt aNWords)
+		{
+		if (aNWords < 0 || aNWords > 5)
+			return;
+		QrtrSendRaw(aTy, aSrcPort, aDstNode, aDstPort, (const TUint8*)aWords, aNWords * 4);
+		}
+
+	void QrtrCtrl(TUint32 aTy, TUint32 aDstNode, TUint32 aDstPort, TUint32 w0, TUint32 w1, TUint32 w2, TUint32 w3)
+		{
+		// union rr_control_msg: { uint32 cmd; union { hello{checksum,versions,capability,reserved}, srv{service,instance,node_id,port_id} } }
+		TUint32 w[5] = { aTy, w0, w1, w2, w3 };
+		QrtrEnqueue(aTy, KQrtrPortCtrl, aDstNode, aDstPort, w, 5);
+		}
+
+	void QrtrAnnounceTo(TUint32 aDstNode, TUint32 aDstPort)
+		{
+		for (TInt i = 0; i < KNumServices; ++i)
+			{
+			TUint32 iw = (KServices[i].iInstance << 8) | KServices[i].iVersion;
+			QrtrCtrl(KQrtrTypeNewServer, aDstNode, aDstPort, KServices[i].iService, iw, KQrtrNode, KServices[i].iPort);
+			}
+		}
+
+	void QrtrFlushTx()
+		{
+		TUint32 now = NKern::TickCount();
+		TUint32 stuckSince = 0;
+		while (gTxTail != gTxHead)
+			{
+			TInt ch = gQrtrChan;
+			if (ch <= 0)
+				return;
+			TInt r = Glink_TrySend(ch, gTxRing[gTxTail], gTxSize[gTxTail]);
+			if (r == KErrNone)
+				{
+				gTxTail = (gTxTail + 1) % KTxSlots;
+				++gTxOkCount;
+				stuckSince = 0;
+				continue;
+				}
+			// No remote intent or TX FIFO full yet: Glink_TrySend itself paces RX_INTENT_REQ; keep FIFO order.
+			if (!stuckSince)
+				stuckSince = now;
+			else if ((TUint32)(now - stuckSince) > (TUint32)NKern::TimerTicks(20000))
+				{
+				Kern::Printf("[qrtr] TX head stuck 20s (err=%d), dropping type=%u (drops so far=%u)",
+					r, (unsigned)ReadLe32(gTxRing[gTxTail] + 4), (unsigned)gTxDropCount);
+				gTxTail = (gTxTail + 1) % KTxSlots;
+				++gTxDropCount;
+				stuckSince = now;
+				}
+			return;
+			}
+		}
+
+	void DumpPacketWords(const TUint8* aData, TInt aLen)
+		{
+		// Sequential hex dump: LE u32 printing hides the tail byte of non-multiple-of-4 packets.
+		static const char kHex[] = "0123456789abcdef";
+		char line[32 * 3 + 1];
+		for (TInt row = 0; row < 2; ++row)
+			{
+			TInt start = row * 32;
+			if (start >= aLen) break;
+			TInt end = Min(aLen, start + 32);
+			TInt p = 0;
+			for (TInt i = start; i < end; ++i)
+				{
+				line[p++] = kHex[aData[i] >> 4];
+				line[p++] = kHex[aData[i] & 0xf];
+				line[p++] = ' ';
+				}
+			line[p] = 0;
+			if (row == 0 && aLen >= 32)
+				Kern::Printf("[qrtr] data hex (%dB) ty=%u src=%u:%u dst=%u:%u sz=%u: %s",
+					aLen, ReadLe32(aData + 4), ReadLe32(aData + 8), ReadLe32(aData + 12),
+					ReadLe32(aData + 24), ReadLe32(aData + 28), ReadLe32(aData + 20), line);
+			else
+				Kern::Printf("[qrtr] data hex2 (%dB): %s", aLen, line);
+			}
+		}
+
+	TInt SmokeBody()
+		{
+		Kern::Printf("[wcn] R18 bring-up: SD 25MHz + /fw fixtures -> MSS PIL self-auth -> GLINK IPCRTR -> QRTR");
+		TInt ticks = NKern::TimerTicks(100);
+		TBool ready = EFalse;
+		for (TInt i = 0; i < 600; ++i)
+			{
+			if (AthenaSd_IsReady())
+				{
+				ready = ETrue;
+				break;
+				}
+			NKern::Sleep(ticks);
+			}
+		if (!ready)
+			{
+			Kern::Printf("[wcn] R18 abort: SD not ready after 60s");
+			return KErrNotReady;
+			}
+
+		TInt r = AthenaSd_Set25MHz();
+		Kern::Printf("[wcn] SD clock 25MHz result=%d", r);
+		if (r != KErrNone)
+			return r;
+		r = WcnFw_Mount();
+		if (r != KErrNone)
+			{
+			Kern::Printf("[wcn] fw mount failed=%d", r);
+			return r;
+			}
+
+		for (TInt i = 0; i < (TInt)(sizeof(KFixtures) / sizeof(KFixtures[0])); ++i)
+			{
+			r = CheckFixture(KFixtures[i]);
+			if (r != KErrNone)
+				return r;
+			}
+
+		// SMEM init (needed by Glink_Start); read item 137 socinfo only, item 134 never touched.
+		r = Smem_Init();
+		Kern::Printf("[wcn] Smem_Init result=%d (item134 untouched)", r);
+		if (r != KErrNone)
+			return r;
+
+		// R19: load RMTFS RAM images from microSD /fw and assign/map the rmtfs shared carve-out BEFORE modem boots
+		r = WcnServices_Init();
+		Kern::Printf("[wcn] WcnServices_Init (Locator/RMTFS/TFTP/WLFW) result=%d", r);
+		if (r != KErrNone)
+			return r;
+
+		// W4: start SMP2P modem edge (SMEM 435 in / 428 out, APCS bit 14) BEFORE MSS boots, matching sdm670/sdm845
+		r = Smp2p_Start(KSmemHostModem);
+		Kern::Printf("[wcn] Smp2p_Start(modem) result=%d", r);
+
+		r = AthenaMss_BootModem();
+		Kern::Printf("[wcn] AthenaMss_BootModem result=%d", r);
+		if (r != KErrNone)
+			{
+			Kern::Printf("[wcn] MSS did NOT boot; skipping GLINK/QRTR. Use USB/COM reboot to restore.");
+			return r;
+			}
+
+		// Poll SMP2P briefly for slave-kernel KMssReady/KMssFatal (like sdm670_assp/qcom_mss.cpp)
+		{
+		TUint32 sk = 0;
+		for (TInt i = 0; i < 5000; ++i)
+			{
+			Smp2p_Poll(KSmemHostModem);
+			if (Smp2p_In(KSmemHostModem, "slave-kernel", sk) == KErrNone && (sk & (KMssReady | KMssFatal)))
+				break;
+			NKern::Sleep(NKern::TimerTicks(1));
+			}
+		Kern::Printf("[wcn] SMP2P post-boot slave-kernel=0x%x (ready=%u handover=%u fatal=%u)",
+			sk, (sk & KMssReady) ? 1 : 0, (sk & KMssHandover) ? 1 : 0, (sk & KMssFatal) ? 1 : 0);
+		if ((sk & KMssHandover) && !(sk & KMssFatal))
+			{
+			TInt rel = AthenaRpm_MssReleaseProxy();
+			Kern::Printf("[wcn] handover: AthenaRpm_MssReleaseProxy -> %d", rel);
+			}
+		}
+
+		Kern::Printf("[wcn] MSS boot complete -> starting modem GLINK (SMEM host %d, kick bit 15)", KSmemHostModem);
+		r = Glink_Start(KSmemHostModem);
+		Kern::Printf("[wcn] Glink_Start result=%d", r);
+		if (r != KErrNone)
+			return r;
+
+		// Wait for IPCRTR open; GLINK VERSION handshake runs in background (1 s resend until VERSION_ACK).
+		TUint32 openStart = NKern::TickCount();
+		TUint32 nextOpenTry = 0;
+		TInt verAckLogged = 0;
+		while (gQrtrChan <= 0)
+			{
+			TUint32 now = NKern::TickCount();
+			if (Glink_IsVersionAcked(KSmemHostModem) && !verAckLogged)
+				{
+				verAckLogged = 1;
+				Kern::Printf("[wcn] GLINK VERSION_ACK confirmed on modem edge");
+				}
+			if ((TInt)(now - nextOpenTry) >= 0)
+				{
+				TInt ch = Glink_Open(KSmemHostModem, "IPCRTR", QrtrRx, NULL);
+				Kern::Printf("[wcn] Glink_Open IPCRTR -> %d (versionAcked=%d)", ch, (TInt)Glink_IsVersionAcked(KSmemHostModem));
+				if (ch > 0)
+					gQrtrChan = ch;
+				nextOpenTry = now + (TUint32)NKern::TimerTicks(500);
+				}
+			if ((TUint32)(now - openStart) >= (TUint32)NKern::TimerTicks(45000))
+				{
+				Kern::Printf("[wcn] IPCRTR open timed out after 45s (GLINK up but modem QRTR not opening)");
+				Glink_Dump(Kern::Printf);
+				return KErrTimedOut;
+				}
+			NKern::Sleep(NKern::TimerTicks(10));
+			}
+
+		// Initial HELLO + announce to modem node 0 (neohw hub::start).
+		QrtrCtrl(KQrtrTypeHello, KQrtrModemNode, KQrtrPortCtrl, 0, 0, 0, 0);
+		QrtrAnnounceTo(KQrtrModemNode, KQrtrPortCtrl);
+		QrtrFlushTx();
+
+		Kern::Printf("[wcn] QRTR router active on IPCRTR (chan=%d, node=%d); watching for modem services...", gQrtrChan, KQrtrNode);
+
+		TUint32 helloNodes[8];
+		TInt nHelloNodes = 0;	// neohw Router::new hello_seen is empty: answering modem's HELLO once is required
+
+		TUint32 startTick = NKern::TickCount();
+		TUint32 lastHelloTick = startTick;
+		TUint32 lastStatTick = startTick;
+		TUint32 lastSmpTick = startTick, lastResumeLogMs = 0;
+		TUint32 lastResumeNode = 0xffffffffu, lastResumePort = 0xffffffffu;
+		TUint32 pktsIn = 0, dataIn = 0, serversSeen = 0, wlfwSeen = 0;
+		TBool gotAnyPacket = EFalse;
+
+		for (;;)
+			{
+			Smp2p_Poll(KSmemHostModem);
+			NKern::Sleep(NKern::TimerTicks(5));
+			QrtrFlushTx();
+
+			// Drain received QRTR packets (popped under FM lock, processed outside lock on our thread).
+			for (TInt budget = 0; budget < 32; ++budget)
+				{
+				static TUint8 sLocal[KRxMaxBytes];
+				TUint8* local = sLocal;
+				TInt len = 0;
+				NKern::FMWait(&gQrtrLock);
+				if (gRxTail == gRxHead)
+					{
+					NKern::FMSignal(&gQrtrLock);
+					break;
+					}
+				len = gRxSize[gRxTail];
+				memcpy(local, gRxRing[gRxTail], len);
+				gRxTail = (gRxTail + 1) % KRxSlots;
+				NKern::FMSignal(&gQrtrLock);
+
+				if (!gotAnyPacket)
+					{
+					gotAnyPacket = ETrue;
+					Kern::Printf("[wcn] first QRTR packet arrived from modem after %u ms",
+						(unsigned)(NKern::TickCount() - startTick) * 1000 / (unsigned)NKern::TimerTicks(1000));
+					}
+				++pktsIn;
+
+				if (len < 32 || ReadLe32(local) != 1)
+					{
+					Kern::Printf("[qrtr] non-v1/short packet len=%d first=%08x", len, ReadLe32(local));
+					continue;
+					}
+				TUint32 ty = ReadLe32(local + 4);
+				TUint32 srcNode = ReadLe32(local + 8);
+				TUint32 srcPort = ReadLe32(local + 12);
+				TUint32 confirm = ReadLe32(local + 16);
+				TUint32 size = ReadLe32(local + 20);
+				TUint32 dstNode = ReadLe32(local + 24);
+				TUint32 dstPort = ReadLe32(local + 28);
+				if (32 + size > (TUint32)len)
+					{
+					Kern::Printf("[qrtr] truncated packet len=%d size=%u", len, size);
+					continue;
+					}
+				if (dstNode != KQrtrNode && dstNode != KQrtrNodeBcast)
+					{
+					Kern::Printf("[qrtr] skip dst_node=%u ty=%u src=%u:%u", dstNode, ty, srcNode, srcPort);
+					continue;
+					}
+
+				// Log non-DATA control packets (RESUME_TX deduplicated per client port to 1 line / 2 s to avoid floods).
+				if (ty != KQrtrTypeData)
+					{
+					TUint32 p[5] = { 0, 0, 0, 0, 0 };
+					for (TInt k = 0; k < 5 && 32 + (k + 1) * 4 <= len; ++k)
+						p[k] = ReadLe32(local + 32 + k * 4);
+					TUint32 nowMs = (TUint32)QrtrMonoMs();
+					if (ty != KQrtrTypeResumeTx || p[1] != lastResumeNode || p[2] != lastResumePort ||
+						nowMs - lastResumeLogMs >= 2000)
+						{
+						if (ty == KQrtrTypeResumeTx)
+							{ lastResumeNode = p[1]; lastResumePort = p[2]; lastResumeLogMs = nowMs; }
+						Kern::Printf("[qrtr] t=%ums RX ty=%u src=%u:%u dst=%u:%u conf=%u size=%u cmd=%u w=[%08x %08x %08x %08x]",
+							(unsigned)nowMs, ty, srcNode, srcPort, dstNode, dstPort, confirm, size, p[0], p[1], p[2], p[3], p[4]);
+						}
+					}
+
+				// Flow control first (neohw hub::handle + OEM ipc_router.h cli{cmd,node_id,port_id}):
+				// every confirm_rx != 0 (except RESUME_TX itself) gets RESUME_TX; src_port = h.dst_port.
+				if (confirm != 0 && ty != KQrtrTypeResumeTx)
+					{
+					TUint32 rw[5] = { KQrtrTypeResumeTx, KQrtrNode, dstPort, 0, 0 };
+					QrtrEnqueue(KQrtrTypeResumeTx, dstPort, srcNode, srcPort, rw, 5);
+					}
+
+				switch (ty)
+					{
+				case KQrtrTypeData:
+					++dataIn;
+					{
+					// Compact log of EVERY incoming DATA packet (~100-300 per boot): no port is allowed to swallow an indication silently.
+					const TUint8* d = local + 32;
+					TUint32 b0 = (size >= 1) ? d[0] : 0;
+					TUint32 qid = (size >= 7 && (b0 == 0 || b0 == 2 || b0 == 4)) ? ((TUint32)d[3] | ((TUint32)d[4] << 8)) : 0;
+					TUint32 qtx = (size >= 7 && (b0 == 0 || b0 == 2 || b0 == 4)) ? ((TUint32)d[1] | ((TUint32)d[2] << 8)) : 0;
+					Kern::Printf("[qrtr] D t=%u %u:%u->%u:%u sz=%u cf=%u b0=%u id=%x tx=%u",
+						(unsigned)QrtrMonoMs(), srcNode, srcPort, dstNode, dstPort, size, confirm, b0, (unsigned)qid, (unsigned)qtx);
+					}
+					WcnServices_OnData(QrtrSendRaw, QrtrTryDirect, srcNode, srcPort, dstPort, local + 32, (TInt)size);
+					break;
+
+				case KQrtrTypeHello:
+					{
+					TBool known = EFalse;
+					for (TInt i = 0; i < nHelloNodes; ++i)
+						if (helloNodes[i] == srcNode)
+							known = ETrue;
+					if (!known)
+						{
+						Kern::Printf("[qrtr] HELLO handshake reply -> %u: sending HELLO + service announce", srcNode);
+						if (nHelloNodes < 8)
+							helloNodes[nHelloNodes++] = srcNode;
+						QrtrCtrl(KQrtrTypeHello, srcNode, KQrtrPortCtrl, 0, 0, 0, 0);
+						QrtrAnnounceTo(srcNode, KQrtrPortCtrl);
+						}
+					break;
+					}
+
+				case KQrtrTypeNewServer:
+				case KQrtrTypeDelServer:
+					if (size >= 20)
+						{
+						const TUint8* p = local + 32;
+						// struct { uint32 cmd; uint32 service, instance, node_id, port_id; }
+						TUint32 service = ReadLe32(p + 4), iw = ReadLe32(p + 8);
+						TUint32 node = ReadLe32(p + 12), port = ReadLe32(p + 16);
+						if (ty == KQrtrTypeDelServer || (service == 0 && port == 0))
+							{
+							if (service != 0)
+								{
+								Kern::Printf("[qrtr] DEL_SERVER %u v%u i%u at %u:%u", service, iw & 0xff, iw >> 8, node, port);
+								WcnServices_OnServer(QrtrSendRaw, EFalse, service, iw, node, port);
+								}
+							break;
+							}
+						++serversSeen;
+						Kern::Printf("[qrtr] server %u v%u i%u at %u:%u%s", service, iw & 0xff, iw >> 8, node, port,
+							service == 69 ? "  <-- WLFW!" : "");
+						WcnServices_OnServer(QrtrSendRaw, ETrue, service, iw, node, port);
+						if (service == 69 && !wlfwSeen)
+							{
+							wlfwSeen = 1;
+							Kern::Printf("[qrtr] *** WLFW SERVICE 69 ONLINE at %u:%u -- WLAN MDSP firmware is running! ***", node, port);
+							}
+						}
+					break;
+
+				case KQrtrTypeNewLookup:
+					if (size >= 20)
+						{
+						const TUint8* p = local + 32;
+						TUint32 service = ReadLe32(p + 4), instance = ReadLe32(p + 8);
+						Kern::Printf("[qrtr] NEW_LOOKUP service=%u instance=%08x from %u:%u -> reply NEW_SERVERs", service, instance, srcNode, srcPort);
+						for (TInt i = 0; i < KNumServices; ++i)
+							{
+							TUint32 iw = (KServices[i].iInstance << 8) | KServices[i].iVersion;
+							if ((service == 0 || service == 0xffffffffu || service == KServices[i].iService) &&
+								(instance == 0 || instance == 0xffffffffu || instance == iw))
+								QrtrCtrl(KQrtrTypeNewServer, srcNode, srcPort,
+									KServices[i].iService, iw, KQrtrNode, KServices[i].iPort);
+							}
+						QrtrCtrl(KQrtrTypeNewServer, srcNode, srcPort, 0, 0, 0, 0);
+						}
+					break;
+
+				default:
+					break;
+					}
+				}
+
+			WcnServices_Tick(QrtrSendRaw, QrtrTryDirect);
+			QrtrFlushTx();
+			if ((TUint32)(NKern::TickCount() - lastSmpTick) >= (TUint32)NKern::TimerTicks(500))
+				{
+				lastSmpTick = NKern::TickCount();
+				SmemCrashPoll();
+				}
+
+			TUint32 now = NKern::TickCount();
+			// If no packet received yet, re-send HELLO + announce to modem every 5 s (covers GLINK/QRTR startup races).
+			if (!gotAnyPacket && (TUint32)(now - lastHelloTick) >= (TUint32)NKern::TimerTicks(5000))
+				{
+				lastHelloTick = now;
+				QrtrCtrl(KQrtrTypeHello, KQrtrModemNode, KQrtrPortCtrl, 0, 0, 0, 0);
+				QrtrAnnounceTo(KQrtrModemNode, KQrtrPortCtrl);
+				Kern::Printf("[wcn] re-sent HELLO + announce to modem (still no inbound QRTR yet)");
+				}
+			if ((TUint32)(now - lastStatTick) >= (TUint32)NKern::TimerTicks(20000))
+				{
+				lastStatTick = now;
+				Kern::Printf("[wcn] R19 heartbeat: %u ms elapsed, pktsIn=%u dataIn=%u servers=%u wlfw=%d txOk=%u txDrop=%u tryOk=%u tryFail=%u rxDrop=%u verAck=%d",
+					(unsigned)(now - startTick) * 1000 / (unsigned)NKern::TimerTicks(1000),
+					(unsigned)pktsIn, (unsigned)dataIn, (unsigned)serversSeen, (TInt)wlfwSeen,
+					(unsigned)gTxOkCount, (unsigned)gTxDropCount, (unsigned)gTryOkCount, (unsigned)gTryFailCount,
+					(unsigned)gRxDropped,
+					(TInt)Glink_IsVersionAcked(KSmemHostModem));
+				TUint32 dlen = 0;
+				const TUint8* desc = (const TUint8*)Smem_Get(KSmemHostModem, 478, &dlen);
+				if (desc && dlen >= 16)
+					Kern::Printf("[wcn] smem478 [txTail=%x txHead=%x rxTail=%x rxHead=%x]",
+						ReadLe32(desc), ReadLe32(desc + 4), ReadLe32(desc + 8), ReadLe32(desc + 12));
+				}
+			}
+		}
+
+	void WcnTrapHandler(TExcTrap* aTrap, DThread*, TAny*)
+		{
+		TUint64 esr = 0, far = 0, elr = 0;
+		__asm__ __volatile__("mrs %0, esr_el1" : "=r"(esr));
+		__asm__ __volatile__("mrs %0, far_el1" : "=r"(far));
+		__asm__ __volatile__("mrs %0, elr_el1" : "=r"(elr));
+		gTrapEsr = (TUint32)esr;
+		gTrapFar = (TUint32)far;
+		gTrapElr = (TUint32)elr;
+		aTrap->Exception(-9501);
+		}
+
+	TInt SmokeThread(TAny*)
+		{
+		TInt r = KErrNone;
+		XTRAP(r, WcnTrapHandler, r = SmokeBody());
+		if (r == -9501)
+			Kern::Printf("[wcn] R18 trapped esr=%08x far=%08x elr=%08x (system stays alive for COM inspection)", gTrapEsr, gTrapFar, gTrapElr);
+		else if (r != KErrNone)
+			Kern::Printf("[wcn] R18 bring-up stopped err=%d (system stays alive for COM inspection)", r);
+		// Park forever; user sends `reboot` over USB ACM / COM monitor when done collecting logs.
+		for (;;)
+			NKern::Sleep(NKern::TimerTicks(1000));
+		return KErrNone;
+		}
+	}
+
+void AthenaWcn_StartAsync()
+	{
+	SThreadCreateInfo info;
+	info.iType = EThreadSupervisor;
+	info.iFunction = SmokeThread;
+	info.iPtr = NULL;
+	info.iSupervisorStack = NULL;
+	info.iSupervisorStackSize = 0;
+	info.iInitialThreadPriority = 24;
+	_LIT(KName, "AthenaWcnR18");
+	info.iName.Set(KName);
+	info.iTotalSize = sizeof(info);
+	TInt r = Kern::ThreadCreate(info);
+	if (r == KErrNone)
+		{
+		DThread* t = (DThread*)info.iHandle;
+		Kern::ThreadResume(*t);
+		}
+	else
+		Kern::Printf("[wcn] failed to create R18 thread: %d", r);
+	}

@@ -83,6 +83,13 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x0a800000, 0x00100000, 1 },		// USB3 DWC3 core + QSCRATCH (+0xf8800): ssusb@a800000 HS CDC-ACM monitor only
 	{ 0x0c012000, 0x00001000, 1 },		// QUSB2 HS PHY (qusb@c012000, qusb2phy rev1) for USB CDC-ACM monitor
 	{ 0x01fcb000, 0x00001000, 1 },		// TCSR USB digital clamp tcsr_clamp_dig_n_1p8 (0x01fcb24c, cleared for USB device mode)
+	{ 0x86000000, 0x00200000, 2 },		// SMEM (Normal NC; modem shared-memory area only)
+	{ 0x01f43000, 0x00001000, 1 },		// TCSR hwlock 3 for SMEM (Device-nGnRE)
+	{ 0x04180000, 0x00001000, 1 },		// MSS RMB
+	{ 0x04080000, 0x00001000, 1 },		// QDSP6SS MSS reset/power
+	{ 0x016c0000, 0x00040000, 1 },		// WLAN ANOC2 SMMU (0x40000 bytes)
+	{ 0x18800000, 0x00260000, 1 },		// WCN3990 WLAN MMIO (CE windows + shadow registers)
+	{ 0x00793000, 0x00001000, 1 },		// SoC PRNG MMIO (future HAL helper)
 };
 const int A64_IoRegionCount = sizeof(A64_IoRegions) / sizeof(A64_IoRegions[0]);
 
@@ -92,6 +99,12 @@ const int A64_IoRegionCount = sizeof(A64_IoRegions) / sizeof(A64_IoRegions[0]);
 const unsigned long A64_FbPhys = 0x9d400000;
 const int A64_FbWidth = 1080, A64_FbHeight = 1620, A64_FbStride = 4320;	// measured ABL splash scanout pitch (calibration probe)
 }
+
+// Persistent kernel log ring (a64_dbgmon.cpp LogInit; weak default returns 0). Sits inside the already mapped
+// Normal NC splash window {0x9d400000, 0x01000000, 2} at +0xb00000, well past the single visible 1080x1620 BGRA
+// frame (0x6ac800 B, ends at 0x9daac800), and inside DTB reserved splash_region@9d400000 (36 MiB). Survives a warm
+// reset so `lastlog` can recover the final ~64 KB of logs after a crash or hard hang even when USB TX died.
+extern "C" unsigned long A64_LastLogPhys() { return 0x9df00000; }
 
 /* --- framebuffer text console (same proven pattern as oneplus_fajita.cpp) ------------------------------------ */
 #define KFb A64_Io(0x9d400000)

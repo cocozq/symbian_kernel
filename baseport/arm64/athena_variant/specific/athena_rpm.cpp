@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// athena_rpm.cpp -- RPM GLINK client on KEY2 (athena) over qcom,rpm-msg-ram for microSD rail votes.
+// athena_rpm.cpp -- KEY2 RPM GLINK client for microSD and allowlisted Wi-Fi RPM votes.
 //
 // Transport identification (source + LOS + R8 hardware read-only probe all agree):
 //  - KEY2 DTB: /soc/rpm-glink compatible "qcom,glink-rpm", qcom,rpm-msg-ram = /soc/memory@0x778000 (0x778000, 0x7000),
@@ -19,10 +19,10 @@
 //  - NO SPMI accesses of any kind (PMIC registers never written by this file). RPM votes go to RPM over GLINK only.
 //  - Writes ONLY: our TX ring words inside [txFifo, txFifo+txSize), tx.head word, rx.tail word after consuming RX bytes,
 //    and APCS kick register (0x17911008 = BIT(0)). Never writes tx.tail, rx.head, TOC, or any other SMEM/MSG RAM byte.
-//  - Only two regulator resources ever requested: ldob5 (pm660l_l5, SD vdd) and ldob2 (pm660l_l2, SD vdd-io), both at
-//    2960000 uV from DTB qcom,vdd-voltage-level / qcom,vdd-io-voltage-level, with Linux SD HPM load KVP "ma"
-//    (800 mA for L5, 325 mA pre-card for L2; sdhci-msm.c SD_VMMC_MAX_LOAD_UA and msm_config_vqmmc_regulator).
-//    Active set only (flags=0); no 1.8 V switch.
+	//  - SD votes use ldob5 (pm660l_l5) and ldob2 (pm660l_l2), both 2960000 uV with Linux load KVP "ma"
+	//    (800 mA for L5, 325 mA pre-card for L2), active set only. The isolated R16 smoke additionally
+	//    requests allowlisted Wi-Fi ldoa IDs 5/9/6/19 and clkA ID 4 votes with exact CAF-derived KVP values.
+	//    No other RPM resources or values are accepted; no 1.8 V SD switch is used.
 //  - Pure polling (no interrupts enabled/unmasked, no Group 0 GIC access, no FIQ change). Bounded timeouts everywhere;
 //    all probe bodies wrapped in XTRAP. Internal eMMC 0x0c0c4000 is never referenced here.
 
@@ -30,6 +30,7 @@
 #include <mmboot.h>
 #include "board.h"
 #include "a64_device.h"
+#include "a64_mutex.h"
 
 namespace
 	{
@@ -51,9 +52,22 @@ namespace
 		};
 
 	const TUint32 KLdobType = 0x626f646c;						// "ldob" LE
+	const TUint32 KLdoaType = 0x616f646c;						// "ldoa" LE (KEY2 Wi-Fi rails)
+	const TUint32 KClkBufType = 0x616b6c63;					// "clkA" LE (RPM XO buffers)
 	const TUint32 KKeySwen = 0x6e657773;						// "swen"
 	const TUint32 KKeyUv = 0x00007675;						// "uv"
 	const TUint32 KKeyMa = 0x0000616d;						// "ma" (RPM_KEY_MA, load vote in mA)
+	const TUint32 KKeyPcEn = 0x6e656370;					// "pcen"
+	const TUint32 KKeyPccb = 0x62636370;
+	const TUint32 KKeyVlvl = 0x6c766c76;						// "vlvl" (voltage level KVP)
+	const TUint32 KKeyEnab = 0x62616e45;						// "Enab" (RPM clock enable KVP)
+	const TUint32 KKeyStat = 0x54415453;						// "STAT" (clk0 qdss_clk state, ceil(INT_MAX/1000)=2147484)
+	const TUint32 KQdssMaxRate = 2147484u;
+	const TUint32 KRwmxType = 0x786d7772;						// "rwmx" (pm660l_s5 level regulator resource)
+	const TUint32 KRwcxType = 0x78637772;						// "rwcx" (pm660l_s3 level regulator resource)
+	const TUint32 KMiscClkType = 0x306b6c63;					// "clk0" (QCOM_SMD_RPM_MISC_CLK: xo/cxo id 0)
+	const TUint32 KAggrClkType = 0x72676761;					// "aggr" (QCOM_SMD_RPM_AGGR_CLK: aggre2_noc_clk id 2)
+	const TUint32 KKeyRateKhz = 0x007a484b;					// "KHz" (QCOM_RPM_SMD_KEY_RATE; branch vote normalizes to 1)
 	const TUint32 KRpmServiceReq = 0x00716572;					// "req\0"
 	const TUint32 KRpmMsgTypeErr = 0x00727265;					// "err\0"
 	const TUint32 KRpmMsgTypeMsgId = 0x2367736d;				// "msg#"
@@ -78,13 +92,18 @@ namespace
 	TInt RpmLastErr = 0;
 	TUint32 MyLcid = 1, Rcid = 0;
 	TBool HaveRcid = EFalse, OpenAckRx = EFalse, OpenReqRx = EFalse;
+	TBool ChannelOpened = EFalse, SdVotesReady = EFalse;
+	TUint32 WifiVoteMask = 0;
+	TUint32 NextMsgId = 1;
+	DMutex* RpmVoteLock = NULL;
+	NFastMutex RpmVoteLockInit;
 	TBool FragActive = EFalse;
 	TUint8 FragBuf[512];
 	TUint32 FragLen = 0;
 
 	// Last complete RPM response payload (from TX_DATA when left_size == 0)
 	TBool RspReady = EFalse;
-	TUint8 RspBuf[512];
+	TUint8 RspBuf[512] __attribute__((aligned(4)));
 	TUint32 RspLen = 0;
 
 	// TX pipe geometry (set from TOC; validated before any use)
@@ -343,6 +362,11 @@ namespace
 					GlinkTx(hdr, 8, NULL, 0);
 				}
 				OpenReqRx = EFalse;
+				OpenAckRx = EFalse;
+				HaveRcid = EFalse;
+				ChannelOpened = EFalse;
+				SdVotesReady = EFalse;
+				WifiVoteMask = 0;
 				return ETrue;
 
 			case GCmdCloseAck:
@@ -389,45 +413,178 @@ namespace
 		if (RspLen >= 32)
 			Say("rsp+16 %08x %08x %08x %08x", (unsigned)w[4], (unsigned)w[5], (unsigned)w[6], (unsigned)w[7]);
 
-		// Scan raw payload for "err\0" (0x00727265) or "resource does not exist" marker.
-		TBool hasErrWord = (w[0] == KRpmMsgTypeErr) || (w[0] == 4u);		// 4 = NACK in v0 header
-		for (TUint32 off = 0; off + 4 <= RspLen; off += 4)
-			{
-			TUint32 v = *(const TUint32*)(RspBuf + off);
-			if (v == KRpmMsgTypeErr)
-				hasErrWord = ETrue;
-			}
-		if (hasErrWord)
-			{
-			aResult = KErrGeneral;
-			Say("RPM NACK/err in response -> vote FAILED");
-			return ETrue;
-			}
-
-		// Format A: mainline qcom_rpm_header (service_type == 'req\0') + blocks -> success if no 'err\0' block.
+		// Mainline/CAF RPM responses carry a service header followed by typed blocks.
+		// The R15 LOS capture showed: 'req', length=12, 'msg#', length=4, <msg_id>.
+		// Match that ID before treating any response as an ACK; service_type alone is not enough.
 		if (w[0] == KRpmServiceReq)
 			{
+			if (RspLen < 8 || w[1] > RspLen - 8)
+				return EFalse;
+
+			TBool haveMatchingId = EFalse;
+			TBool haveError = EFalse;
+			TUint32 errorCode = 0;
+			TUint32 off = 8;
+			TUint32 end = 8 + w[1];
+			while (off + 8 <= end)
+				{
+				TUint32 blockType = *(const TUint32*)(RspBuf + off);
+				TUint32 blockLen = *(const TUint32*)(RspBuf + off + 4);
+				if (blockLen > end - (off + 8))
+					return EFalse;
+				if (blockType == KRpmMsgTypeMsgId && blockLen >= 4)
+					haveMatchingId = (*(const TUint32*)(RspBuf + off + 8) == aWantId);
+				if (blockType == KRpmMsgTypeErr)
+					{
+					haveError = ETrue;
+					if (blockLen >= 4)
+						errorCode = *(const TUint32*)(RspBuf + off + 8);
+					}
+				TUint32 step = 8 + ((blockLen + 3u) & ~3u);
+				if (step > end - off)
+					return EFalse;
+				off += step;
+				}
+			if (!haveMatchingId)
+				return EFalse;
+			if (haveError)
+				{
+				aResult = KErrGeneral;
+				Say("RPM error block for msg_id=%d code=%x", (int)aWantId, (unsigned)errorCode);
+				return ETrue;
+				}
 			aResult = KErrNone;
-			Say("ACK (service_type req, no err block) id_want=%d", (int)aWantId);
+			Say("ACK (req/msg#) msg_id=%d matched", (int)aWantId);
 			return ETrue;
 			}
 
-		// Format B: 4.4 msm_rpm_ack_msg_v0 {req(3=ACK), req_len, rsc_id, msg_len, id_ack}: match id_ack.
+		// Legacy 4.4 msm_rpm_ack_msg_v0: {req(3=ACK), ..., id_ack}.
 		if (w[0] == 3u && w[4] == aWantId)
 			{
 			aResult = KErrNone;
 			Say("ACK (v0 ack hdr) msg_id=%d matched", (int)aWantId);
 			return ETrue;
 			}
-		// Fallback: any response block carrying our msg_id at word[4] (e.g. msg# block with id at offset 16).
-		if (w[4] == aWantId)
+		if (w[0] == 4u && w[4] == aWantId)
 			{
-			aResult = KErrNone;
-			Say("ACK matched id_ack=%d (hdr word0=%08x)", (int)w[4], (unsigned)w[0]);
+			aResult = KErrGeneral;
+			Say("NACK (v0 ack hdr) msg_id=%d matched", (int)aWantId);
 			return ETrue;
 			}
 		aResult = KErrTimedOut;
 		return EFalse;
+		}
+
+	TUint32 NextMessageId()
+		{
+		TUint32 id = NextMsgId++;
+		if (id == 0 || id == 1)
+			id = NextMsgId++;
+		return id;
+		}
+
+	TBool IsAllowedWifiVote(TUint32 aSet, TUint32 aType, TUint32 aResId,
+				const TUint32* aKeys, const TUint32* aVals, TInt aCount)
+		{
+		if (aType == KLdoaType && aSet == 0)
+			{
+			if (aResId == 5)
+				return aCount == 2 && aKeys[0] == KKeySwen && aVals[0] == 1 &&
+					aKeys[1] == KKeyUv && aVals[1] == 848000;
+			if (aResId == 9 || aResId == 6 || aResId == 19)
+				{
+				TUint32 expectedUv = aResId == 9 ? 1750000 : (aResId == 6 ? 1200000 : 3200000);
+				return aCount == 2 && aKeys[0] == KKeyUv && aVals[0] == expectedUv &&
+					aKeys[1] == KKeyPcEn && aVals[1] == 2;
+			}
+			}
+		if (aType == KClkBufType && aResId == 4 && aSet <= 1)
+			return aCount == 1 && aKeys[0] == KKeyPccb && aVals[0] == 1;
+		// MSS proxy votes (OEM pil_mss_make_proxy_votes): rwmx/rwcx level rails + cxo (xo) clock.
+		// DTB regulator-s5-level / regulator-s3-level use voltage level "vlvl"=0x180; rwcx load 100 mA ("ma"=100).
+		// KVP order follows RPM_REGULATOR_PARAM_* enum index (ENABLE, CURRENT, LEVEL). All id 0.
+		if (aType == KRwmxType && aResId == 0 && aSet <= 1)
+			return aCount == 2 && aKeys[0] == KKeySwen && (aVals[0] == 1 || aVals[0] == 0) &&
+				aKeys[1] == KKeyVlvl && (aVals[1] == 0x180 || aVals[1] == 0) &&
+				(aVals[0] == 1 ? aVals[1] == 0x180 : aVals[1] == 0);
+		if (aType == KRwcxType && aResId == 0 && aSet <= 1)
+			return aCount == 3 && aKeys[0] == KKeySwen && (aVals[0] == 1 || aVals[0] == 0) &&
+				aKeys[1] == KKeyMa && (aVals[1] == 100 || aVals[1] == 0) &&
+				aKeys[2] == KKeyVlvl && (aVals[2] == 0x180 || aVals[2] == 0) &&
+				(aVals[0] == 1 ? (aVals[1] == 100 && aVals[2] == 0x180) : (aVals[1] == 0 && aVals[2] == 0));
+		if (aType == KMiscClkType && aResId == 0 && aSet <= 1)
+			return aCount == 1 && aKeys[0] == KKeyEnab && (aVals[0] == 1 || aVals[0] == 0);
+		// qdss_clk proxy clock (DTB qcom,proxy-clock-names): clk0 id 1, key "STAT", ceil(INT_MAX/1000)=2147484
+		if (aType == KMiscClkType && aResId == 1 && aSet <= 1)
+			return aCount == 1 && aKeys[0] == KKeyStat && (aVals[0] == KQdssMaxRate || aVals[0] == 0);
+		// aggre2_noc_clk (type "aggr", id 2, key "KHz" = 1 active & sleep): parent of aggre2_noc_smmu_clk
+		// (DTB arm,smmu-anoc2 clks <0x26 0x59>, clk-smd-rpm.c DEFINE_CLK_SMD_RPM(aggr, id 2) + branch normalize).
+		if (aType == KAggrClkType && aResId == 2 && aSet <= 1)
+			return aCount == 1 && aKeys[0] == KKeyRateKhz && aVals[0] == 1;
+		return EFalse;
+		}
+
+	TInt SendKvpVote(TUint32 aSet, TUint32 aType, TUint32 aResId,
+			 const TUint32* aKeys, const TUint32* aVals, TInt aCount,
+			 const char* aTag)
+		{
+		if (!aKeys || !aVals || aCount < 1 || aCount > 3 || aSet > 1 ||
+			!IsAllowedWifiVote(aSet, aType, aResId, aKeys, aVals, aCount))
+			return KErrArgument;
+
+		TUint32 pkt[16];
+		for (TInt i = 0; i < 16; ++i)
+			pkt[i] = 0;
+		TUint32 msgId = NextMessageId();
+		TUint32 dataLen = (TUint32)aCount * 12u;
+		TUint32 packetLen = 8u + 20u + dataLen;
+		pkt[0] = KRpmServiceReq;						// service_type 'req\\0'
+		pkt[1] = 20u + dataLen;						// header tail + KVP bytes
+		pkt[2] = msgId;								// msg_id
+		pkt[3] = aSet;								// active=0, sleep=1
+		pkt[4] = aType;								// resource type fourcc
+		pkt[5] = aResId;								// resource id
+		pkt[6] = dataLen;							// KVP byte count
+		for (TInt i = 0; i < aCount; ++i)
+			{
+			TInt at = 7 + i * 3;
+			pkt[at] = aKeys[i];
+			pkt[at + 1] = 4;
+			pkt[at + 2] = aVals[i];
+			}
+
+		TUint32 thdr[4] = { (TUint32)GCmdTxData | (MyLcid << 16), 0u, packetLen, 0u };
+		RspReady = EFalse;
+		RspLen = 0;
+		FragActive = EFalse;
+		FragLen = 0;
+
+		TInt r = GlinkTx(thdr, 16, (const TUint8*)pkt, packetLen);
+		if (r != KErrNone)
+			{
+			Say("vote %s type=%08x id=%d TX failed r=%d", aTag, (unsigned)aType, (int)aResId, r);
+			return r;
+			}
+		Say("sent vote %s set=%d type=%08x id=%d kvps=%d msg_id=%d",
+			aTag, (int)aSet, (unsigned)aType, (int)aResId, (int)aCount, (int)msgId);
+
+		TInt deadline = 3000;
+		while (deadline > 0)
+			{
+			while (PumpOne()) {}
+			if (RspReady)
+				{
+				TInt vr = KErrGeneral;
+				if (ParseAndMatchAck(msgId, vr))
+					return vr;
+				RspReady = EFalse;
+				}
+			NKern::Sleep(NKern::TimerTicks(2));
+			deadline -= 2;
+			}
+		Say("vote %s type=%08x id=%d TIMEOUT waiting ACK (3s)",
+			aTag, (unsigned)aType, (int)aResId);
+		return KErrTimedOut;
 		}
 
 	TInt SendRailVote(TUint32 aResId, TUint32 aUv, TUint32 aMa, const char* aTag)
@@ -436,10 +593,7 @@ namespace
 		TUint32 pkt[16];
 		for (int i = 0; i < 16; ++i)
 			pkt[i] = 0;
-		static TUint32 nextMsgId = 1;
-		TUint32 msgId = nextMsgId++;
-		if (msgId == 0 || msgId == 1)
-			msgId = nextMsgId++;
+		TUint32 msgId = NextMessageId();
 
 		pkt[0] = KRpmServiceReq;						// service_type 'req\0'
 		pkt[1] = 20 + 36;								// hdr.length = sizeof(qcom_rpm_request)=20 + count=36
@@ -493,7 +647,13 @@ namespace
 
 	TInt PowerBody()
 		{
-		// Parse TOC (read-only)
+		if (!ChannelOpened)
+			{
+			OpenAckRx = EFalse;
+			OpenReqRx = EFalse;
+			HaveRcid = EFalse;
+			Rcid = 0;
+			// Parse TOC (read-only)
 		const TUint32 tocPhys = KRpmMsgRamBase + KRpmMsgRamSize - KRpmTocSize;	// 0x77ef00
 		TUint32 magic = R32(tocPhys), count = R32(tocPhys + 4);
 		if (magic != KRpmTocMagic || count > (KRpmTocSize - 8) / 12)
@@ -553,16 +713,16 @@ namespace
 			}
 		Say("open state: reqRx=%d ackRx=%d haveRcid=%d (rcid=%d lcid=%d)",
 			(int)OpenReqRx, (int)OpenAckRx, (int)HaveRcid, (int)Rcid, (int)MyLcid);
-		if (!OpenReqRx && !OpenAckRx)
+		if (!(OpenReqRx && OpenAckRx && HaveRcid))
 			{
-			Say("channel open failed (no RPM OPEN/OPEN_ACK) - no votes sent");
+			Say("channel not fully open - no votes sent");
 			return KErrTimedOut;
 			}
-		if (!OpenReqRx)
-			{
-			// If only OPEN_ACK arrived, use RPM's OPEN to learn rcid before TX_DATA responses.
-			Say("note: no RPM-initiated OPEN yet (tx uses lcid=%d)", (int)MyLcid);
-			}
+		ChannelOpened = ETrue;
+		}
+
+		if (SdVotesReady)
+			return KErrNone;
 
 		// Step 2: vote VDD (ldob5) and VDD-IO (ldob2) to DTB 2960000 uV on active set, with Linux HPM load (ma) KVP.
 		TInt r5 = SendRailVote(5, KUvSd, 800, "vdd(l5)");		// SD_VMMC_MAX_LOAD_UA = 800000 uA -> 800 mA
@@ -580,6 +740,156 @@ namespace
 			}
 
 		Say("both ldob5 & ldob2 active votes ACKed (2960000 uV) - 0 SPMI writes");
+		SdVotesReady = ETrue;
+		return KErrNone;
+		}
+
+	TInt WifiPowerBody()
+		{
+		TInt r = PowerBody();
+		if (r != KErrNone)
+			return r;
+
+		const TUint32 l5Keys[2] = { KKeySwen, KKeyUv };
+		const TUint32 l5Vals[2] = { 1, 848000 };
+		if (!(WifiVoteMask & (1u << 0)))
+			{
+			r = SendKvpVote(0, KLdoaType, 5, l5Keys, l5Vals, 2, "wifi-vdd-0.8-cx-mx");
+			if (r != KErrNone) return r;
+			WifiVoteMask |= 1u << 0;
+			}
+
+		// rpm-smd-regulator.c: PIN_CTRL_MODE ("pcmd") is SMPS/VS-only (unsupported for LDOs); stock pin-ctrl LDO
+		// enable sends ONLY { uv, pcen } in param index order (no swen, no pcmd).
+		const TUint32 pinKeys[2] = { KKeyUv, KKeyPcEn };
+		const TUint32 l9Vals[2] = { 1750000, 2 };
+		if (!(WifiVoteMask & (1u << 1)))
+			{
+			r = SendKvpVote(0, KLdoaType, 9, pinKeys, l9Vals, 2, "wifi-vdd-1.8-xo");
+			if (r != KErrNone) return r;
+			WifiVoteMask |= 1u << 1;
+			}
+
+		const TUint32 l6Vals[2] = { 1200000, 2 };
+		if (!(WifiVoteMask & (1u << 2)))
+			{
+			r = SendKvpVote(0, KLdoaType, 6, pinKeys, l6Vals, 2, "wifi-vdd-1.3-rfa");
+			if (r != KErrNone) return r;
+			WifiVoteMask |= 1u << 2;
+			}
+
+		const TUint32 l19Vals[2] = { 3200000, 2 };
+		if (!(WifiVoteMask & (1u << 3)))
+			{
+			r = SendKvpVote(0, KLdoaType, 19, pinKeys, l19Vals, 2, "wifi-vdd-3.3-ch0");
+			if (r != KErrNone) return r;
+			WifiVoteMask |= 1u << 3;
+			}
+
+		const TUint32 clkKey[1] = { KKeyPccb };
+		const TUint32 clkOn[1] = { 1 };
+		if (!(WifiVoteMask & (1u << 4)))
+			{
+			r = SendKvpVote(0, KClkBufType, 4, clkKey, clkOn, 1, "rf_clk1_pin-active");
+			if (r != KErrNone) return r;
+			WifiVoteMask |= 1u << 4;
+			}
+		if (!(WifiVoteMask & (1u << 5)))
+			{
+			r = SendKvpVote(1, KClkBufType, 4, clkKey, clkOn, 1, "rf_clk1_pin-sleep");
+			if (r != KErrNone) return r;
+			WifiVoteMask |= 1u << 5;
+			}
+
+		// SMMU aggr2 clock must be on and latched BEFORE WCN3990 SMMU TLB/SMR/S2CR operations (BB arm_smmu_enable_clocks).
+		const TUint32 rateKeys[1] = { KKeyRateKhz }, rateOne[1] = { 1 };
+		if (!(WifiVoteMask & (1u << 6)))
+			{
+			r = SendKvpVote(0, KAggrClkType, 2, rateKeys, rateOne, 1, "aggr2-noc-smmu-active");
+			if (r != KErrNone) return r;
+			WifiVoteMask |= 1u << 6;
+			}
+		if (!(WifiVoteMask & (1u << 7)))
+			{
+			r = SendKvpVote(1, KAggrClkType, 2, rateKeys, rateOne, 1, "aggr2-noc-smmu-sleep");
+			if (r != KErrNone) return r;
+			WifiVoteMask |= 1u << 7;
+			}
+
+		Say("Wi-Fi LDOA + rf_clk1_pin + aggr2 SMMU clk RPM votes ACKed; no SPMI writes");
+		return KErrNone;
+		}
+
+	TUint32 MssProxyVoteMask = 0;
+
+	TInt MssProxyBody()
+		{
+		TInt r = PowerBody();
+		if (r != KErrNone)
+			return r;
+
+		// Order per OEM pil_mss_make_proxy_votes: vreg_mx (rwmx), then xo clock, then vreg_cx (rwcx).
+		// Keep votes latched for the whole session (never unvote before/during modem & WLAN bring-up).
+		const TUint32 mxKeys[2] = { KKeySwen, KKeyVlvl }, mxVals[2] = { 1, 0x180 };
+		const TUint32 xoKey[1] = { KKeyEnab }, xoVal[1] = { 1 };
+		const TUint32 qdssKey[1] = { KKeyStat }, qdssVal[1] = { KQdssMaxRate };
+		const TUint32 cxKeys[3] = { KKeySwen, KKeyMa, KKeyVlvl }, cxVals[3] = { 1, 100, 0x180 };
+		for (TInt set = 0; set <= 1; ++set)
+			{
+			TUint32 bit = (TUint32)(set * 4);
+			if (!(MssProxyVoteMask & (1u << bit)))
+				{
+				r = SendKvpVote((TUint32)set, KRwmxType, 0, mxKeys, mxVals, 2, "mss-rwmx");
+				if (r != KErrNone) return r;
+				MssProxyVoteMask |= 1u << bit;
+				}
+			if (!(MssProxyVoteMask & (1u << (bit + 1))))
+				{
+				r = SendKvpVote((TUint32)set, KMiscClkType, 0, xoKey, xoVal, 1, "mss-xo-clk0");
+				if (r != KErrNone) return r;
+				MssProxyVoteMask |= 1u << (bit + 1);
+				}
+			if (!(MssProxyVoteMask & (1u << (bit + 2))))
+				{
+				r = SendKvpVote((TUint32)set, KMiscClkType, 1, qdssKey, qdssVal, 1, "mss-qdss-clk1");
+				if (r != KErrNone) return r;
+				MssProxyVoteMask |= 1u << (bit + 2);
+				}
+			if (!(MssProxyVoteMask & (1u << (bit + 3))))
+				{
+				r = SendKvpVote((TUint32)set, KRwcxType, 0, cxKeys, cxVals, 3, "mss-rwcx");
+				if (r != KErrNone) return r;
+				MssProxyVoteMask |= 1u << (bit + 3);
+				}
+			}
+
+		// Wi-Fi rails and reference clock stay on too (cached inside WifiPowerBody).
+		r = WifiPowerBody();
+		Say("MSS proxy votes ACKed mask=%x (Wi-Fi rails also on); votes held", (unsigned)MssProxyVoteMask);
+		return r;
+		}
+
+	TInt MssReleaseProxyBody()
+		{
+		// Matching sdm670_assp/sdm845_assp ReleaseProxy() after SMP2P handover (Linux qcom_msa_handover):
+		// release proxy votes so modem rails/xo are no longer pinned at turbo.
+		const TUint32 mxKeys[2] = { KKeySwen, KKeyVlvl }, mxOff[2] = { 0, 0 };
+		const TUint32 xoKey[1] = { KKeyEnab }, xoOff[1] = { 0 };
+		const TUint32 qdssKey[1] = { KKeyStat }, qdssOff[1] = { 0 };
+		const TUint32 cxKeys[3] = { KKeySwen, KKeyMa, KKeyVlvl }, cxOff[3] = { 0, 0, 0 };
+		TInt r = KErrNone;
+		for (TInt set = 0; set <= 1; ++set)
+			{
+			r = SendKvpVote((TUint32)set, KRwcxType, 0, cxKeys, cxOff, 3, "mss-rwcx-rel");
+			if (r != KErrNone) return r;
+			r = SendKvpVote((TUint32)set, KMiscClkType, 1, qdssKey, qdssOff, 1, "mss-qdss-rel");
+			if (r != KErrNone) return r;
+			r = SendKvpVote((TUint32)set, KMiscClkType, 0, xoKey, xoOff, 1, "mss-xo-rel");
+			if (r != KErrNone) return r;
+			r = SendKvpVote((TUint32)set, KRwmxType, 0, mxKeys, mxOff, 2, "mss-rwmx-rel");
+			if (r != KErrNone) return r;
+			}
+		Say("MSS proxy votes RELEASED after handover (rwcx/xo/rwmx off); Wi-Fi rails still held");
 		return KErrNone;
 		}
 
@@ -602,24 +912,47 @@ namespace
 		aTrap->Exception(-9500);
 		}
 
+	TInt EnterRpmVoteLock()
+		{
+		TInt r = A64Mutex_Init(RpmVoteLock, RpmVoteLockInit, _L("AthenaRpmVote"), KMutexOrdGeneral0);
+		if (r != KErrNone)
+			return r;
+		NKern::ThreadEnterCS();
+		Kern::MutexWait(*RpmVoteLock);
+		return KErrNone;
+		}
+
+	void LeaveRpmVoteLock()
+		{
+		Kern::MutexSignal(*RpmVoteLock);
+		NKern::ThreadLeaveCS();
+		}
+
 	TA64DevState RpmStatus(TDes8& aDetail)
 		{
 		A64Device_Format(aDetail, "%s", RpmSummary);
-		return RpmLastErr ? EA64DevError : (OpenAckRx || OpenReqRx ? EA64DevOk : EA64DevPartial);
+		return RpmLastErr ? EA64DevError : (ChannelOpened ? EA64DevOk : EA64DevPartial);
 		}
-	A64_DEVICE("rpmg", "RPM GLINK SD rail votes", "athena_rpm", RpmStatus);
+	A64_DEVICE("rpmg", "RPM GLINK rail votes", "athena_rpm", RpmStatus);
 	}
 
 TInt AthenaRpm_SdPowerVote()
 	{
+	TInt r = EnterRpmVoteLock();
+	if (r != KErrNone)
+		return r;
+	if (SdVotesReady)
+		{
+		LeaveRpmVoteLock();
+		return KErrNone;
+		}
+
 	RpmSummary[0] = 0;
-	OpenAckRx = EFalse; OpenReqRx = EFalse; HaveRcid = EFalse;
-	TInt r = KErrNone;
 	XTRAP(r, RpmTrapHandler, r = PowerBody());
 	if (r != KErrNone)
 		{
 		RpmLastErr = r;
-		SetSummary("vote failed r=%d (no SPMI)", r);
+		SetSummary("SD vote failed r=%d (no SPMI)", r);
 		Say("SdPowerVote result r=%d (contained)", r);
 		}
 	else
@@ -627,5 +960,64 @@ TInt AthenaRpm_SdPowerVote()
 		RpmLastErr = 0;
 		SetSummary("ldob5/2 ACK 2.96V lcid=%d", (int)MyLcid);
 		}
+	LeaveRpmVoteLock();
+	return r;
+	}
+
+TInt AthenaRpm_WifiPowerVote()
+	{
+	TInt r = EnterRpmVoteLock();
+	if (r != KErrNone)
+		return r;
+
+	RpmSummary[0] = 0;
+	XTRAP(r, RpmTrapHandler, r = WifiPowerBody());
+	if (r != KErrNone)
+		{
+		RpmLastErr = r;
+		SetSummary("Wi-Fi RPM vote failed r=%d (no SPMI)", r);
+		Say("WifiPowerVote result r=%d (contained)", r);
+		}
+	else
+		{
+		RpmLastErr = 0;
+		SetSummary("Wi-Fi votes ACKed mask=%x lcid=%d", (unsigned)WifiVoteMask, (int)MyLcid);
+		}
+	LeaveRpmVoteLock();
+	return r;
+	}
+
+TInt AthenaRpm_MssProxyVote()
+	{
+	TInt r = EnterRpmVoteLock();
+	if (r != KErrNone)
+		return r;
+
+	RpmSummary[0] = 0;
+	XTRAP(r, RpmTrapHandler, r = MssProxyBody());
+	if (r != KErrNone)
+		{
+		RpmLastErr = r;
+		SetSummary("MSS proxy vote failed r=%d (no SPMI)", r);
+		Say("MssProxyVote result r=%d (contained)", r);
+		}
+	else
+		{
+		RpmLastErr = 0;
+		SetSummary("MSS proxy+Wi-Fi ACKed mask=%x lcid=%d", (unsigned)MssProxyVoteMask, (int)MyLcid);
+		}
+	LeaveRpmVoteLock();
+	return r;
+	}
+
+TInt AthenaRpm_MssReleaseProxy()
+	{
+	TInt r = EnterRpmVoteLock();
+	if (r != KErrNone)
+		return r;
+	XTRAP(r, RpmTrapHandler, r = MssReleaseProxyBody());
+	if (r != KErrNone)
+		Say("MssReleaseProxy result r=%d (contained)", r);
+	LeaveRpmVoteLock();
 	return r;
 	}

@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// athena_telhal.cpp -- KEY2 (athena) variant HAL functions the Wi-Fi user side needs from the kernel, as NeoSymbian
+// EHalGroupVariant (a64_variant.cpp forwards 0x4e1b/0x4e1c/0x4e1d/0x4e23 here), matching the Pixel 3a XL
+// sdm670_assp/qcom_telhal.cpp ABI that reference/neohw's WIFID.EXE and NEONET.EXE are built against
+// (sys/src/lib.rs FW_READ/WLAN_MSA/WLAN_START/PRNG, wifid/src/hal.rs, neonet/src/lib.rs).
+//   0x4e1b FwRead      a1 = SIo { 0; byte offset; len <= 64 KB; buf }, a2 = "IMAGE/NAME.EXT" (8.3, in a 32-byte
+//                      buffer): read-only access to the microSD /fw files (WcnFw_* in wcn_fwstore.cpp), the role of
+//                      the Pixel's modem_a FAT16. len 0 -> the file's size; else the bytes read. WIFID's board data
+//                      source on OnePlus (IMAGE/BDWLAN.Bxx / IMAGE/BDWLAN.BIN).
+//   0x4e1c WlanMsa     a1 = SIo { op; phys; size; secure }: op 2 returns the MSA carve-out address >> 12 (wifid
+//                      hal.rs Fw::msa()); op 1 assign / op 0 release are idempotent checks here because athena's W1
+//                      (athena_wcn_services.cpp WlfwAssignMsa) already made the SCM VMID assignment at WLFW
+//                      MSA_INFO. Regions are inside [KMsaPhys, KMsaPhys + KMsaSize), 4K aligned.
+//   0x4e1d WlanStart   Wcn3990_Start() (athena_wcn3990.cpp): already up from W1; KErrInUse while it runs, as Pixel
+//   0x4e23 Prng        a1 = TDes8* (1..256 bytes): the SoC hardware PRNG at 0x00793000, AHB clock voted through
+//                      GCC 0x152004 bit 13 (gcc-sdm660.c gcc_prng_ahb_clk), for WIFID's SNonce and NEONET's seed.
+// Everything else the dispatcher forwards here (0x4e0d..0x4e18, 0x4e24..0x4e28, 0x4e2a: modem/ADSP/IPA/audio/haptic)
+// stays KErrNotSupported on KEY2: this port runs no MODEMD/HWHUB/ADSP.
+// Safety: every access here is a read (WcnFw_* is read-only; Prng reads the SoC PRNG only). No SPMI/PMIC writes.
+#include <kernel/kern_priv.h>
+#include <platform.h>
+#include "board.h"
+
+TInt WcnFw_Find(const char* aName, TUint64& aSize);			// wcn_fwstore.cpp: /fw on microSD, read-only
+TInt WcnFw_ReadAt(TUint32 aIdx, TUint64 aOffset, TUint32 aLen, TUint8* aBuf);
+TInt Wcn3990_Start();										// athena_wcn3990.cpp: W2 data path on its own thread
+
+namespace
+	{
+	struct SIo { TUint32 iA, iB, iLen, iBuf; };
+	const TInt KChunk = 0x10000;
+	const TUint32 KMsaPhys = 0x85700000u, KMsaSize = 0x00100000u;	// athena_wcn_services.cpp KMsaPhys/KMsaSize
+	const TUint32 KPrng = 0x00793000u, KPrngClkVote = 0x00152004u;	// Pixel qcom_telhal.cpp; SDM660 gcc-sdm660.c
+
+	// a file of /fw (microSD, read-only) by its 8.3 path under IMAGE/ -- the Pixel FwRead accepts only IMAGE/NAME.EXT
+	static TInt FwRead(const SIo& aIo, const TAny* aUserPath)
+		{
+		if (!aUserPath || aIo.iLen > (TUint32)KChunk)
+			return KErrArgument;
+		char path[32];
+		kumemget(path, aUserPath, sizeof(path) - 1);
+		path[sizeof(path) - 1] = 0;
+		TInt n = 0;
+		for (; path[n]; ++n)
+			{
+			char c = path[n];
+			if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+				c == '-' || (c == '.' && n && path[n - 1] != '.') || (c == '/' && n == 5)))
+				return KErrArgument;
+			}
+		if (n < 7 || memcompare((const TUint8*)path, 6, (const TUint8*)"IMAGE/", 6))
+			return KErrArgument;
+		TUint64 size = 0;
+		TInt idx = WcnFw_Find(path + 6, size);				// basename, case-insensitive, /fw directory
+		if (idx < 0)
+			return idx;
+		if (!aIo.iLen)
+			return (TInt)size;
+		if (aIo.iB >= size)
+			return 0;
+		TUint32 len = aIo.iLen;
+		if ((TUint64)len > size - aIo.iB)
+			len = (TUint32)(size - aIo.iB);
+		NKern::ThreadEnterCS();
+		TUint8* k = (TUint8*)Kern::Alloc(len);
+		NKern::ThreadLeaveCS();
+		if (!k)
+			return KErrNoMemory;
+		TInt r = WcnFw_ReadAt((TUint32)idx, aIo.iB, len, k);
+		if (r == KErrNone)
+			kumemput((TAny*)aIo.iBuf, k, len);
+		NKern::ThreadEnterCS();
+		Kern::Free(k);
+		NKern::ThreadLeaveCS();
+		return r == KErrNone ? (TInt)len : r;
+		}
+
+	// the Wi-Fi firmware's MSA regions: op 2 address query (wifid), op 1/0 idempotent (W1 already assigned them)
+	static TInt WlanMsa(const SIo& aIo)
+		{
+		if (aIo.iA == 2)									// WiFi::Fw::msa(): the carve-out base >> 12
+			{
+			if (aIo.iB || aIo.iLen || aIo.iBuf)
+				return KErrArgument;
+			return (TInt)(KMsaPhys >> 12);
+			}
+		TUint32 phys = aIo.iB, size = aIo.iLen;
+		if (aIo.iA > 1 || !size || (phys | size) & 0xfff || phys < KMsaPhys || size > KMsaSize ||
+			phys - KMsaPhys > KMsaSize - size)
+			return KErrArgument;
+		// athena W1 (athena_wcn_services.cpp WlfwAssignMsa) did the Scm_AssignMem for the WLFW MSA_INFO regions;
+		// re-assigning here would need the "owners" mask of a region TZ may no longer see as HLOS-owned. Idempotent.
+		if (aIo.iA == 1)
+			{
+			Kern::Printf("[telhal] WlanMsa op1 %08x+%x secure=%u: already assigned in W1 -> ok",
+				(unsigned)phys, size, (unsigned)(aIo.iBuf ? 1 : 0));
+			return KErrNone;
+			}
+		Kern::Printf("[telhal] WlanMsa op0 release %08x+%x -> ok", (unsigned)phys, size);
+		return KErrNone;
+		}
+
+	// ---- Prng (0x4e23): a1 = TDes8* whose length (1..256) is the bytes wanted, filled from the SoC's PRNG (the
+	// execution-environment view at 0x793000, as Linux qcom-rng "prng-ee": DATA_OUT +0, STATUS +4 bit 0 = data
+	// available, nothing to configure). Its AHB clock is the "prng" vote at GCC 0x152004 bit 13 (SDM660 gcc-sdm660.c
+	// gcc_prng_ahb_clk: enable_reg 0x52004, BIT(13); GCC base 0x00100000), voted again here. For the Wi-Fi
+	// handshake's nonces (W4) and NEONET's RNG seed.
+	static TUint32 PrngWord()			// 0 = none within ~1 ms
+		{
+		TLinAddr lin = A64_Io(KPrng);
+		if (!lin)
+			return 0;
+		volatile TUint32* prng = (volatile TUint32*)lin;
+		*(volatile TUint32*)A64_Io(KPrngClkVote) |= 1u << 13;
+		TUint32 v = 0;
+		for (TInt t = 0; t < 1000 && !v; ++t)		// a word takes well under 1 ms; 0 counts as "not yet", as Linux
+			{
+			if (prng[1] & 1)
+				v = prng[0];
+			if (!v)
+				Kern::NanoWait(1000);
+			}
+		return v;
+		}
+
+	static TInt Prng(TAny* aDes)
+		{
+		if (!aDes)
+			return KErrArgument;
+		TInt len = Kern::ThreadGetDesLength(&Kern::CurrentThread(), aDes);
+		if (len < 1 || len > 256)
+			return KErrArgument;
+		for (TInt i = 0; i < len; i += 4)
+			{
+			TUint32 v = PrngWord();
+			if (!v)
+				return KErrNotReady;
+			TPtrC8 word((const TUint8*)&v, Min(4, len - i));
+			TInt r = Kern::ThreadDesWrite(&Kern::CurrentThread(), aDes, word, i, KChunkShiftBy0, NULL);
+			if (r != KErrNone)
+				return r;
+			}
+		return KErrNone;
+		}
+	}
+
+TInt A64Tel_Hal(TInt aFunction, TAny* a1, TAny* a2)
+	{
+	if (!Kern::CurrentThreadHasCapability(ECapabilityCommDD, __PLATSEC_DIAGNOSTIC_STRING("NeoSymbian modem")))
+		return KErrPermissionDenied;
+	switch (aFunction)
+		{
+	case 0x4e1b:					// FwRead
+		{
+		SIo io;
+		kumemget32(&io, a1, sizeof(io));
+		return FwRead(io, a2);
+		}
+	case 0x4e1c:					// WlanMsa
+		{
+		SIo io;
+		kumemget32(&io, a1, sizeof(io));
+		return WlanMsa(io);
+		}
+	case 0x4e1d:					// WlanStart -> the W2 data path (already up from W1; KErrInUse while it runs)
+		return Wcn3990_Start();
+	case 0x4e23:					// Prng
+		return Prng(a1);
+		}
+	return KErrNotSupported;
+	}

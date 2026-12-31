@@ -68,7 +68,7 @@ namespace
 
 	// Read-only results published to the device registry and logs.
 	enum { EStateIdle, EStateRunning, EStateOk, EStateNoCard, EStatePowerOrBus, EStateUnsupported, EStateError };
-	TInt SdState = EStateIdle;
+	volatile TInt SdState = EStateIdle;
 	TUint32 PsBefore, VendorBefore, Caps0, ClockCtrlBefore, Gpio54Ctl, Gpio54Val;
 	TUint32 Ocr = 0, Rca = 0, Cid[4], CsdRaw[4];
 	TUint64 Sectors = 0;
@@ -156,7 +156,82 @@ namespace
 		Set(EClockCtrl, 16, 1u);								// SDHCI_CLOCK_INT_EN
 		for (TInt i = 0; i < KSpin && !(Get(EClockCtrl, 16) & 2); ++i)
 			{}
-		Set(EClockCtrl, 16, 1u | 4u);							// INT_EN | SDHCI_CLOCK_CARD_EN (reads back 0x7)
+		Set(EClockCtrl, 16, 1u | 4u);							// INT_EN | CARD_EN (stable + card enable reads back 0x7)
+		}
+
+	// RCG2 fields and update sequence follow CAF/Linux clk-rcg2.c and gcc-sdm660.c.
+	TInt ProgramAppsRcg(TUint32 aCfg, TUint32 aM, TUint32 aN, TUint32 aD)
+		{
+		Gcc(KGccSdcc2Rcg + 8) = (Gcc(KGccSdcc2Rcg + 8) & ~0xffu) | aM;
+		Gcc(KGccSdcc2Rcg + 0xc) = (Gcc(KGccSdcc2Rcg + 0xc) & ~0xffu) | aN;
+		Gcc(KGccSdcc2Rcg + 0x10) = (Gcc(KGccSdcc2Rcg + 0x10) & ~0xffu) | aD;
+		Gcc(KGccSdcc2Rcg + 4) = (Gcc(KGccSdcc2Rcg + 4) & ~0x33ffu) | aCfg;
+		Dmb();
+		Gcc(KGccSdcc2Rcg) = Gcc(KGccSdcc2Rcg) | 1u;			// Linux clk_rcg2_update_config: set CMD_UPDATE only; ROOT_OFF is status
+		Dmb();
+		for (TInt i = 0; i < KSpin && (Gcc(KGccSdcc2Rcg) & 1u); ++i)
+			{}
+		return (Gcc(KGccSdcc2Rcg) & 1u) ? KErrTimedOut : KErrNone;
+		}
+
+	TInt Set25MHzBody()
+		{
+		if (SdState != EStateOk || !DmaBuf)
+			return KErrNotReady;
+		if (!WaitClear(EPresentState, EPsCmdInhibit | EPsDatInhibit))
+			return KErrNotReady;
+
+		// Stop the SD clock at an idle command boundary before changing the RCG parent/dividers.
+		Set(EClockCtrl, 16, 0);
+		Dmb();
+		for (TInt i = 0; i < KSpin && (Get(EClockCtrl, 16) & 4u); ++i)
+			{}
+		if (Get(EClockCtrl, 16) & 4u)
+			return KErrTimedOut;
+
+		// CAF gcc-sdm660.c: SDCC2 selects gcc_parent_map_8; PLL0_EARLY_DIV maps to selector 2 (map_7 uses 6).
+		// F(25000000, P_PLL0_EARLY_DIV_CLK_SRC, 6, 1, 2): 300 MHz / 6 / 2 dual-edge = 25 MHz.
+		// RCG CFG = mode 0x2000 | src_sel(2)<<8 | pre_div(2*6-1) = 0x220b; M=1, N=~(2-1)=0xfe, D=~2=0xfd.
+		TInt r = ProgramAppsRcg(0x220bu, 1u, 0xfeu, 0xfdu);
+		if (r != KErrNone)
+			{
+			// Linux clk_rcg2 also treats an update timeout as unresolved; do not queue another update while CMD_UPDATE is stuck.
+			Say("25MHz RCG update failed r=%d cmd=%08x cfg=%08x", r,
+				(unsigned)Gcc(KGccSdcc2Rcg), (unsigned)Gcc(KGccSdcc2Rcg + 4));
+			Say("RCG m=%x n=%x d=%x; SD clock left gated",
+				(unsigned)Gcc(KGccSdcc2Rcg + 8), (unsigned)Gcc(KGccSdcc2Rcg + 0xc),
+				(unsigned)Gcc(KGccSdcc2Rcg + 0x10));
+			return r;
+			}
+
+		SdClock(0); // Qualcomm SDHCI uses divider 0; card frequency is set only by the GCC RCG.
+		for (TInt i = 0; i < KSpin && (Get(EClockCtrl, 16) & 7u) != 7u; ++i)
+			{}
+		if ((Get(EClockCtrl, 16) & 7u) == 7u)
+			{
+			Say("clock set 25MHz cfg=%08x m=%08x n=%08x d=%08x ctrl=%04x",
+				(unsigned)Gcc(KGccSdcc2Rcg + 4), (unsigned)Gcc(KGccSdcc2Rcg + 8),
+				(unsigned)Gcc(KGccSdcc2Rcg + 0xc), (unsigned)Gcc(KGccSdcc2Rcg + 0x10),
+				(unsigned)Get(EClockCtrl, 16));
+			SetStage("SDHC/SDXC read-only probe PASS; 25 MHz clock", KErrNone);
+			return KErrNone;
+			}
+
+		// The RCG change completed, but SDHCI did not resume its clock. Attempt source-backed 400 kHz recovery only now.
+		TInt rr = ProgramAppsRcg(0x2017u, 1u, 0xfcu, 0xfbu);
+		if (rr == KErrNone)
+			{
+			SdClock(0);
+			for (TInt i = 0; i < KSpin && (Get(EClockCtrl, 16) & 7u) != 7u; ++i)
+				{}
+			if ((Get(EClockCtrl, 16) & 7u) == 7u)
+				Say("clock 25MHz host-enable timeout; 400k restored");
+			else
+				Say("400k RCG restored; SDHCI clock unstable ctrl=%x", (unsigned)Get(EClockCtrl, 16));
+			}
+		else
+			Say("400k RCG recovery failed r=%d cmd=%08x; SD clock gated", rr, (unsigned)Gcc(KGccSdcc2Rcg));
+		return KErrTimedOut;
 		}
 
 	// Enable SDCC2 GCC clocks FIRST (AHB interface clock before touching any SDHCI MMIO register at 0x0c084xxx: reading
@@ -178,7 +253,7 @@ namespace
 		Gcc(KGccSdcc2Rcg + 0xc) = (Gcc(KGccSdcc2Rcg + 0xc) & ~0xffu) | 0xfcu;
 		Gcc(KGccSdcc2Rcg + 0x10) = (Gcc(KGccSdcc2Rcg + 0x10) & ~0xffu) | 0xfbu;
 		Dmb();
-		Gcc(KGccSdcc2Rcg) = (Gcc(KGccSdcc2Rcg) & ~(1u << 31)) | 1u;	// CMD_UPDATE, clear ROOT_OFF
+		Gcc(KGccSdcc2Rcg) = Gcc(KGccSdcc2Rcg) | 1u;			// Linux clk_rcg2_update_config: set CMD_UPDATE only
 		Dmb();
 		for (TInt i = 0; i < KSpin && (Gcc(KGccSdcc2Rcg) & 1u); ++i)
 			{}
@@ -553,7 +628,6 @@ namespace
 			}
 		TUint32 h0 = Fnv1a(s0, 512), hm = r18 == KErrNone ? Fnv1a(multi, sizeof(multi)) : 0;
 		TBool ok = (r17a == KErrNone && r17b == KErrNone && r18 == KErrNone);
-		SdState = ok ? EStateOk : EStateError;
 		TUint32 capMb = (TUint32)(Sectors >> 11);			// AppendFormat supports only single 'l' (no %llu)
 		Say("CID hi %08x %08x", Cid[3], Cid[2]);
 		Say("CID lo %08x %08x", Cid[1], Cid[0]);
@@ -578,6 +652,37 @@ namespace
 			SetStage("CMD17/18 read failed", r17a != KErrNone ? r17a : (r17b != KErrNone ? r17b : r18));
 			Say("read incomplete %d/%d/%d", r17a, r17b, r18);
 			}
+		Dmb();
+		SdState = ok ? EStateOk : EStateError;
+		}
+
+	TInt ReadSectorsBody(TUint32 aLba, TUint32 aCount, TUint8* aBuf)
+		{
+		if (SdState != EStateOk || !DmaBuf)
+			return KErrNotReady;
+		Dmb();
+		if (!aCount)
+			return KErrNone;
+		if (!aBuf)
+			return KErrArgument;
+		TUint64 end = (TUint64)aLba + (TUint64)aCount;
+		TUint64 bytes = (TUint64)aCount * 512u;
+		if (end > Sectors || bytes > 0xffffffffull || (TUint64)(TUint32)aBuf + bytes > 0x100000000ull)
+			return KErrArgument;
+		TUint32 done = 0;
+		while (done < aCount)
+			{
+			TInt n = (aCount - done) > (TUint32)KDmaMax ? KDmaMax : (TInt)(aCount - done);
+			TUint cmd = n > 1 ? 18u : 17u;
+			TInt r = ReadBlocks(cmd, aLba + done, n, 512, aBuf + (TUint64)done * 512);
+			if (r != KErrNone)
+				{
+				Say("ReadSectors CMD18 lba=%u count=%d err=%d", aLba + done, n, r);
+				return r;
+				}
+			done += (TUint32)n;
+			}
+		return KErrNone;
 		}
 
 	TUint32 TrapEsr = 0, TrapFar = 0;
@@ -639,6 +744,51 @@ namespace
 			}
 		}
 	A64_DEVICE("sd", "microSD card (read-only stage 1)", "athena_sd", SdStatus);
+	}
+
+TBool AthenaSd_IsReady()
+	{
+	return SdState == EStateOk;
+	}
+
+TUint64 AthenaSd_Sectors()
+	{
+	if (SdState != EStateOk)
+		return 0;
+	Dmb();
+	return Sectors;
+	}
+
+TInt AthenaSd_ReadSectors(TUint32 aLba, TUint32 aCount, TUint8* aBuf)
+	{
+	if (!aCount)
+		return KErrNone;
+	if (!aBuf)
+		return KErrArgument;
+	TInt r = KErrNone;
+	XTRAP(r, SdTrapHandler, r = ReadSectorsBody(aLba, aCount, aBuf));
+	if (r == -9500)
+		{
+		SdState = EStateError;
+		Say("ReadSectors trapped ESR=%08x FAR=%08x", TrapEsr, TrapFar);
+		return KErrGeneral;
+		}
+	return r;
+	}
+
+TInt AthenaSd_Set25MHz()
+	{
+	TInt r = KErrNone;
+	XTRAP(r, SdTrapHandler, r = Set25MHzBody());
+	if (r == -9500)
+		{
+		SdState = EStateError;
+		Say("clock switch trapped ESR=%08x FAR=%08x", TrapEsr, TrapFar);
+		return KErrGeneral;
+		}
+	if (r != KErrNone)
+		LastErr = r;
+	return r;
 	}
 
 void AthenaSd_StartAsync()

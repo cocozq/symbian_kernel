@@ -310,8 +310,10 @@ static TA64DevState BattStatus(TDes8& aDetail)
 	}
 A64_DEVICE("battery", "PM660 battery (read-only)", "athena_battery", BattStatus);
 
+extern void AthenaWcn_StartAsync();
+
 // athena has no other A64StartBuses override (weak default in a64_variant.cpp): initialise read-only SPMI map and
-// kick off the asynchronous read-only microSD probe thread.
+// kick off the asynchronous read-only microSD probe, then its staged firmware-store smoke test.
 void A64StartBuses()
 	{
 	TUint32 w[8];
@@ -319,4 +321,5 @@ void A64StartBuses()
 	Kern::Printf("[batt] init r=%d v=%08x mo=%x nz=%d", r, ArbVerRaw, ArbMapOff, ArbMapNz);
 	Kern::Printf("[batt] pct=%u uV=%u t=%d s=%d", w[3], w[4], LastIdsType, LastIdsSub);
 	AthenaSd_StartAsync();
+	AthenaWcn_StartAsync();
 	}
