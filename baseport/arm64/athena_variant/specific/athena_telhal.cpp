@@ -341,6 +341,16 @@ namespace
 				int rr = AthenaQupWriteRead(KQup6, 0x34, &rg, 1, rv, 2);
 				Kern::Printf("[audio] TFA9892 reg 0x%02x -> r=%d val=0x%02x%02x", rg, rr, rv[0], rv[1]);
 				}
+			// Power up TFA9892 in DSP-bypass mode (mirroring fajita_audio.cpp TFA9894):
+			// clear PWDN (bit 0) and CFE (bit 9), set AMPE (bit 3) and SBSL (bit 6).
+			unsigned char r9[3] = { 0x09, 0x80, 0x48 };
+			int wr = AthenaQupWrite(KQup6, 0x34, r9, 3);
+			unsigned char g9 = 0x09, v9[2] = { 0, 0 };
+			int rb = AthenaQupWriteRead(KQup6, 0x34, &g9, 1, v9, 2);
+			unsigned char g0 = 0x00, v0[2] = { 0, 0 };
+			int sb = AthenaQupWriteRead(KQup6, 0x34, &g0, 1, v0, 2);
+			Kern::Printf("[audio] TFA9892 bypass-on wr=%d reg09=0x%02x%02x(%d) status=0x%02x%02x(%d)",
+				wr, v9[0], v9[1], rb, v0[0], v0[1], sb);
 			}
 		unsigned char reg0 = 0x00, cid = 0;
 		int ar = AthenaQupWriteRead(KQup6, 0x10, &reg0, 1, &cid, 1);

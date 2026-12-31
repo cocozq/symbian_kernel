@@ -1256,29 +1256,8 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 				return KErrNone;
 				}
 			}
-		if (srcPort == 0x22 && size >= 7 && aPkt[32] == 0)
-			{
-			TUint16 txn = (TUint16)aPkt[33] | ((TUint16)aPkt[34] << 8);
-			TUint16 msgId = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
-			if (msgId == 0x0033)
-				{
-				// Swallow MODEMD's NAS SET_SYSTEM_SELECTION_PREFERENCE (voice-only 2G/3G downgrade)
-				// which triggers ipa_util.c:1089 IPA Assert ~1s after UNICOM LTE attaches.
-				// Reply synthetically with QMI success (res=0, err=0).
-				Kern::Printf("[hub-relay] suppressed MODEMD NAS SET_SYS_SEL (0x33) txn=%u -> synthetic OK", (unsigned)txn);
-				TUint8 resp[32 + 14];
-				TUint32 hdr[8] = { 1, KQrtrTypeData, dstNode, dstPort, 0, 14, KQrtrNode, srcPort };
-				for (TInt i = 0; i < 8; ++i) WriteLe32(resp + i * 4, hdr[i]);
-				resp[32] = 2;						// QMI response
-				resp[33] = (TUint8)txn; resp[34] = (TUint8)(txn >> 8);
-				resp[35] = 0x33; resp[36] = 0x00;	// msg_id = 0x0033
-				resp[37] = 7; resp[38] = 0;			// qmi len = 7
-				resp[39] = 0x02; resp[40] = 4; resp[41] = 0;	// TLV 0x02 RESULT len=4
-				resp[42] = 0; resp[43] = 0; resp[44] = 0; resp[45] = 0;
-				HubPushPkt(resp, sizeof(resp));
-				return KErrNone;
-				}
-			}
+	// Allow MODEMD NAS SET_SYSTEM_SELECTION_PREFERENCE (0x33) now that IPA v2.6L + BAM EP3/4/5 + anoc2_smmu are UP,
+	// matching sdm670/sdm845 CS voice calling (China Unicom CS registration).
 		if (gQrtrChan <= 0)
 			return KErrNotReady;
 		QrtrSendRaw(ty, srcPort, dstNode, dstPort, aPkt + 32, (TInt)size);
@@ -1326,6 +1305,12 @@ TInt WcnAdsp_ChanSend(TInt aChan, const TUint8* aData, TInt aLen)
 	TInt ch = (aChan == 1) ? gAdspChanQrtr : (aChan == 2) ? gAdspChanApr : 0;
 	if (ch <= 0)
 		return KErrNotReady;
+	if (aChan == 2)
+		{
+		static TUint32 sAprTx = 0;
+		if (++sAprTx <= 12)
+			Kern::Printf("[adsp-tx] ch=apr #%u len=%d", (unsigned)sAprTx, aLen);
+		}
 	return Glink_Send(ch, aData, aLen);
 	}
 
