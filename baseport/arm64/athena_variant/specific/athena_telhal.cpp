@@ -21,6 +21,7 @@
 #include <kernel/kern_priv.h>
 #include <platform.h>
 #include "board.h"
+#include "athena_qup.h"
 #include "../../common/inc/a64_mutex.h"
 
 TInt WcnFw_Find(const char* aName, TUint64& aSize);			// wcn_fwstore.cpp: /fw on microSD, read-only
@@ -286,11 +287,35 @@ namespace
 		return r;
 		}
 
-	// ---- T3c: Audio (0x4e18) — codec/amp state tracking for KEY2 (tasha WCD9335 SLIMbus + tfa98xx@34).
-	// Returns KErrNone for ops 1..5 so AUDIOD.EXE advances cleanly; hardware codec/PA init follows in T3d.
+	// ---- T3d: Audio (0x4e18) — KEY2 speaker PA (TFA98xx@34) + headphone DAC (AK4376@10) on i2c_6 (0x0c1b6000).
+	static TBool gAudioProbed = EFalse;
+	static void ProbeKey2Audio()
+		{
+		if (gAudioProbed)
+			return;
+		gAudioProbed = ETrue;
+		const unsigned int KQup6 = 0x0c1b6000u, KRcg = 0x28020u, KCbcr = 0x28008u;
+		int bi = AthenaQupBusInit(KQup6, KRcg, KCbcr, 22, 23, 3);
+		Kern::Printf("[audio] i2c_6 (BLSP2 QUP2 0x%x) init -> %d", KQup6, bi);
+		if (bi != EQupOk)
+			return;
+		AthenaGpioWriteOut(48, 0);
+		NKern::Sleep(Max(1, NKern::TimerTicks(2)));
+		AthenaGpioWriteOut(48, 1);
+		NKern::Sleep(Max(1, NKern::TimerTicks(5)));
+		unsigned char reg3 = 0x03, rev[2] = { 0, 0 };
+		int tr = AthenaQupWriteRead(KQup6, 0x34, &reg3, 1, rev, 2);
+		Kern::Printf("[audio] TFA98xx@34 reg03 -> r=%d val=0x%02x%02x", tr, rev[0], rev[1]);
+		unsigned char reg0 = 0x00, cid = 0;
+		int ar = AthenaQupWriteRead(KQup6, 0x10, &reg0, 1, &cid, 1);
+		Kern::Printf("[audio] AK4376@10 reg00 -> r=%d val=0x%02x", ar, cid);
+		}
+
 	static TInt AudioControl(TUint32 aOp, TUint32 aArg)
 		{
 		++gAudioOps;
+		if (aOp == 1)
+			ProbeKey2Audio();
 		switch (aOp)
 			{
 		case 1: gAudioRun = ETrue; gAudioRoute = (TInt)aArg; break;

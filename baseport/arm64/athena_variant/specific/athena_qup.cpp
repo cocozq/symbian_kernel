@@ -21,10 +21,10 @@
 namespace
 	{
 	const unsigned int KGccPhys = 0x00100000;
-	const unsigned int KQup1Phys = 0x0c175000, KQup4Phys = 0x0c178000;
+	const unsigned int KQup1Phys = 0x0c175000, KQup4Phys = 0x0c178000, KQup6Phys = 0x0c1b6000;
 
 	// GCC offsets (gcc-sdm660.c)
-	const unsigned int KOffVoteReg = 0x52004, KVoteMask = 1u << 17, KOffAhbHalt = 0x17004;
+	const unsigned int KOffVoteReg = 0x52004, KVoteMask = 1u << 17, KVoteBlsp2 = 1u << 15, KOffAhbHalt = 0x17004;
 
 	// QUP register offsets (i2c-msm-v2.h)
 	enum EReg {
@@ -59,11 +59,15 @@ namespace
 		unsigned int iPhys;
 		unsigned int iOutFifoBytes, iInFifoBytes, iIoModes, iClkCtl;
 		};
-	SBusInfo Buses[2] = {{KQup1Phys, 32, 32, 0, KI2cClkCtl400k}, {KQup4Phys, 32, 32, 0, KI2cClkCtl400k}};
+	SBusInfo Buses[3] = {
+		{KQup1Phys, 32, 32, 0, KI2cClkCtl400k},
+		{KQup4Phys, 32, 32, 0, KI2cClkCtl400k},
+		{KQup6Phys, 32, 32, 0, KI2cClkCtl400k}
+	};
 
-	unsigned int DiagStatus[2], DiagOp[2], DiagErrFlags[2];
-	unsigned int RxDiagW[2][4], RxDiagCnt[2], RxDiagFifoCnt[2];
-	unsigned int LastXferUs[2], LastRxLeftover[2];
+	unsigned int DiagStatus[3], DiagOp[3], DiagErrFlags[3];
+	unsigned int RxDiagW[3][4], RxDiagCnt[3], RxDiagFifoCnt[3];
+	unsigned int LastXferUs[3], LastRxLeftover[3];
 
 	volatile unsigned int& Reg(unsigned long aAddr) { return *(volatile unsigned int*)aAddr; }
 	void Wmb() { __asm__ __volatile__("dmb sy" ::: "memory"); }
@@ -92,7 +96,9 @@ namespace
 	const SPinMap PinMaps[] = {
 		{2, 0x00100000}, {3, 0x00100000},					// SOUTH
 		{13, 0x00900000}, {14, 0x00900000}, {15, 0x00900000},	// NORTH
-		{42, 0x00100000},									// SOUTH
+		{22, 0x00500000}, {23, 0x00500000},					// CENTER (BLSP2 QUP2 / i2c_6)
+		{27, 0x00900000},									// NORTH (AK4376 dac-gpio)
+		{42, 0x00100000}, {48, 0x00100000},					// SOUTH (48 = TFA98xx reset-gpio)
 		// NOTE: GPIO 53 is deliberately NOT in PinMaps (it is also the LCD panel reset oem,disp-rst-n-gpio).
 		{61, 0x00900000}, {67, 0x00900000}, {70, 0x00900000}	// NORTH (70 = touchpad power_2p8_en)
 	};
@@ -111,7 +117,7 @@ namespace
 
 	int BusIndex(unsigned int aPhys)
 		{
-		return aPhys == KQup1Phys ? 0 : aPhys == KQup4Phys ? 1 : -1;
+		return aPhys == KQup1Phys ? 0 : aPhys == KQup4Phys ? 1 : aPhys == KQup6Phys ? 2 : -1;
 		}
 
 	// Vendor i2c_msm_qup_state_set: first wait for current QUP_STATE_VALID, write new state, then poll
@@ -436,8 +442,8 @@ int AthenaQupBusInit(unsigned int aQupPhys, unsigned int aRcgOff, unsigned int a
 	if (bi < 0 || !PinPhys(aSdaPin) || !PinPhys(aSclPin))
 		return EQupStateErr;
 
-	// 1. BLSP1 shared AHB vote (gcc_blsp1_ahb_clk, CLK_ENABLE_HAND_OFF: vote register 0x52004 bit 17)
-	GWrite(KOffVoteReg, GRead(KOffVoteReg) | KVoteMask);
+	// 1. BLSP shared AHB vote (gcc_blsp1_ahb_clk bit 17, or gcc_blsp2_ahb_clk bit 15)
+	GWrite(KOffVoteReg, GRead(KOffVoteReg) | (aQupPhys == KQup6Phys ? KVoteBlsp2 : KVoteMask));
 
 	// 2. I2C apps core clock: RCG2 CFG = src_sel 0 (XO 19.2 MHz), src_div 0 (pre-divider 1); update; then CBCR enable bit0.
 	GWrite(aRcgOff + 4, 0);
