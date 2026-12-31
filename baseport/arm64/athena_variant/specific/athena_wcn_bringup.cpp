@@ -22,6 +22,7 @@ TInt AthenaMss_BootModem();
 void AthenaMss_ReserveMdt();
 void AthenaIpa_HwInit();
 TBool Ipa_IsDataReady();
+void AthenaAudio_ProbeOnce();
 TInt AthenaRpm_MssReleaseProxy();
 TBool AthenaSd_IsReady();
 TInt AthenaSd_Set25MHz();
@@ -899,6 +900,7 @@ namespace
 		// T3: bring up KEY2 ADSP (PAS 1, lpass SMP2P/GLINK) once MSS+IPCRTR are already running.
 		TInt adspR = AthenaAdsp_Boot();
 		Kern::Printf("[wcn] AthenaAdsp_Boot -> %d", adspR);
+		AthenaAudio_ProbeOnce();
 
 		TUint32 helloNodes[8];
 		TInt nHelloNodes = 0;	// neohw Router::new hello_seen is empty: answering modem's HELLO once is required

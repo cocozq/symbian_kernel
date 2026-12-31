@@ -75,7 +75,9 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x00100000, 0x00094000, 1 },		// P4: GCC clocks/votes (BLSP1 AHB vote 0x52004, QUP1 RCG 0x19020, QUP4 RCG 0x1f020)
 	{ 0x0c175000, 0x00001000, 1 },		// P4: BLSP1 QUP1 I2C (physical keyboard STMPE at 0x40)
 	{ 0x0c178000, 0x00001000, 1 },		// P4: BLSP1 QUP4 I2C (screen touch Synaptics RMI4 at 0x70)
-	{ 0x03100000, 0x00200000, 1 },		// P4: TLMM SOUTH tile (gpio2/3 QUP1 SDA/SCL, gpio42 keyboard vdd)
+	{ 0x0c1b6000, 0x00001000, 1 },		// T3d: BLSP2 QUP2 I2C (i2c_6: TFA98xx@34 + AK4376@10)
+	{ 0x03100000, 0x00200000, 1 },		// P4: TLMM SOUTH tile (gpio2/3 QUP1 SDA/SCL, gpio42 keyboard vdd, gpio48 TFA98xx rst)
+	{ 0x03500000, 0x00100000, 1 },		// T3d: TLMM CENTER tile (gpio22/23 i2c_6 SDA/SCL)
 	{ 0x03900000, 0x00100000, 1 },		// P4: TLMM NORTH tile (gpio13/14/15/61/67 + microSD CD gpio54 read-only; GPIO 53 panel reset never touched)
 	{ 0x0c084000, 0x00001000, 1 },		// microSD slot SDHCI (sdhci@c084000, mmc1) -- READ-ONLY driver only; internal eMMC 0x0c0c4000 NEVER mapped
 	{ 0x0800f000, 0x00001000, 1 },		// SPMI PMIC arbiter core (battery read-only FG telemetry; ee0 observer EXT_READL only)

@@ -498,3 +498,5 @@ TInt A64Tel_Hal(TInt aFunction, TAny* a1, TAny* a2)
 		}
 	return KErrNotSupported;
 	}
+
+void AthenaAudio_ProbeOnce() { ProbeKey2Audio(); }
