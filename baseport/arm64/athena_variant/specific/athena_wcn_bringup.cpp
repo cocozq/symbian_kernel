@@ -1234,6 +1234,28 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 				(unsigned)(aPkt[33] | (aPkt[34] << 8)),
 				(unsigned)(aPkt[35] | (aPkt[36] << 8)),
 				(unsigned)size);
+		if ((srcPort == 0x2a || srcPort == 0x2b) && size >= 7 && aPkt[32] == 0)
+			{
+			TUint16 txn = (TUint16)aPkt[33] | ((TUint16)aPkt[34] << 8);
+			TUint16 msgId = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
+			if (msgId == 0x0020)
+				{
+				// Temporarily hold WDS START_NETWORK until ps_logging_helper.c:1043 DPL assert is resolved,
+				// keeping SIM1 + UNICOM LTE online while bringing up TFA98xx@34 / AK4376@10 audio hardware.
+				Kern::Printf("[hub-relay] paused WDS START_NETWORK (0x20) port=0x%x txn=%u -> err=14", (unsigned)srcPort, (unsigned)txn);
+				TUint8 resp[32 + 14];
+				TUint32 hdr[8] = { 1, KQrtrTypeData, dstNode, dstPort, 0, 14, KQrtrNode, srcPort };
+				for (TInt i = 0; i < 8; ++i) WriteLe32(resp + i * 4, hdr[i]);
+				resp[32] = 2;
+				resp[33] = (TUint8)txn; resp[34] = (TUint8)(txn >> 8);
+				resp[35] = 0x20; resp[36] = 0x00;
+				resp[37] = 7; resp[38] = 0;
+				resp[39] = 0x02; resp[40] = 4; resp[41] = 0;
+				resp[42] = 1; resp[43] = 0; resp[44] = 14; resp[45] = 0;	// QMI_ERR_CALL_FAILED
+				HubPushPkt(resp, sizeof(resp));
+				return KErrNone;
+				}
+			}
 		if (srcPort == 0x22 && size >= 7 && aPkt[32] == 0)
 			{
 			TUint16 txn = (TUint16)aPkt[33] | ((TUint16)aPkt[34] << 8);

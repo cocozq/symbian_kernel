@@ -492,6 +492,9 @@ namespace
 			if (aResId == 5)
 				return aCount == 2 && aKeys[0] == KKeySwen && aVals[0] == 1 &&
 					aKeys[1] == KKeyUv && aVals[1] == 848000;
+			if (aResId == 13)
+				return aCount == 2 && aKeys[0] == KKeySwen && aVals[0] == 1 &&
+					aKeys[1] == KKeyUv && aVals[1] == 1800000;
 			if (aResId == 9 || aResId == 6 || aResId == 19)
 				{
 				TUint32 expectedUv = aResId == 9 ? 1750000 : (aResId == 6 ? 1200000 : 3200000);
@@ -1052,6 +1055,29 @@ TInt AthenaRpm_IpaVote()
 	XTRAP(r, RpmTrapHandler, r = IpaVoteBody());
 	if (r != KErrNone)
 		Say("IpaVote result r=%d (contained)", r);
+	LeaveRpmVoteLock();
+	return r;
+	}
+
+static TInt AudioPowerVoteBody()
+	{
+	// pm660_l13 (ldoa13): 1.8 V shared VDD for TFA98xx@34 and AK4376@10 (sdm660-bbry-athena.dtsi)
+	const TUint32 keys[2] = { KKeySwen, KKeyUv };
+	const TUint32 vals[2] = { 1, 1800000 };
+	TInt r = SendKvpVote(0, KLdoaType, 13, keys, vals, 2, "audio-l13");
+	if (r == KErrNone)
+		Say("Audio pm660_l13 (1.8V) ACKed");
+	return r;
+	}
+
+TInt AthenaRpm_AudioPowerVote()
+	{
+	TInt r = EnterRpmVoteLock();
+	if (r != KErrNone)
+		return r;
+	XTRAP(r, RpmTrapHandler, r = AudioPowerVoteBody());
+	if (r != KErrNone)
+		Say("AudioPowerVote result r=%d (contained)", r);
 	LeaveRpmVoteLock();
 	return r;
 	}

@@ -34,6 +34,7 @@ void WcnServices_GetRmtfsInfo(TUint32& aPhys, TUint32& aSize);
 void WcnAdsp_GetState(TUint32 aOut[4]);						// athena_wcn_bringup.cpp: T3b ADSP relay
 TInt WcnAdsp_ChanSend(TInt aChan, const TUint8* aData, TInt aLen);
 TInt WcnAdsp_ChanRecv(TInt aChan, TUint8* aBuf, TInt aMaxLen);
+TInt AthenaRpm_AudioPowerVote();								// athena_rpm.cpp: pm660_l13 1.8V for TFA98xx/AK4376
 
 namespace
 	{
@@ -298,6 +299,9 @@ namespace
 		if (gAudioProbed)
 			return;
 		gAudioProbed = ETrue;
+		TInt pr = AthenaRpm_AudioPowerVote();
+		Kern::Printf("[audio] AthenaRpm_AudioPowerVote(pm660_l13 1.8V) -> %d", pr);
+		NKern::Sleep(Max(1, NKern::TimerTicks(5)));
 		const unsigned int KQup6 = 0x0c1b6000u, KRcg = 0x28020u, KCbcr = 0x28008u;
 		int bi = AthenaQupBusInit(KQup6, KRcg, KCbcr, 22, 23, 3);
 		Kern::Printf("[audio] i2c_6 (BLSP2 QUP2 0x%x) init -> %d", KQup6, bi);
