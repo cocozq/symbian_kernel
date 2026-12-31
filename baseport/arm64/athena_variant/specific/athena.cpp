@@ -79,6 +79,7 @@ const SA64IoRegion A64_IoRegions[] = {
 	{ 0x03100000, 0x00200000, 1 },		// P4: TLMM SOUTH tile (gpio2/3 QUP1 SDA/SCL, gpio42 keyboard vdd, gpio48 TFA98xx rst)
 	{ 0x03500000, 0x00100000, 1 },		// T3d: TLMM CENTER tile (gpio22/23 i2c_6 SDA/SCL)
 	{ 0x03900000, 0x00100000, 1 },		// P4: TLMM NORTH tile (gpio13/14/15/61/67 + microSD CD gpio54 read-only; GPIO 53 panel reset never touched)
+	{ 0x15070000, 0x00010000, 1 },		// T3j: LPI TLMM (ter_mi2s gpio4/5/6/7 func4 drv8 for TFA9892@0x34)
 	{ 0x0c084000, 0x00001000, 1 },		// microSD slot SDHCI (sdhci@c084000, mmc1) -- READ-ONLY driver only; internal eMMC 0x0c0c4000 NEVER mapped
 	{ 0x0800f000, 0x00001000, 1 },		// SPMI PMIC arbiter core (battery read-only FG telemetry; ee0 observer EXT_READL only)
 	{ 0x09400000, 0x00020000, 1 },		// SPMI observer channels 0..511 (read-only EXT_READL; no channel write pages mapped)

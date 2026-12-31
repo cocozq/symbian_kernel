@@ -301,6 +301,19 @@ namespace
 		gAudioProbed = ETrue;
 		TInt pr = AthenaRpm_AudioPowerVote();
 		Kern::Printf("[audio] AthenaRpm_AudioPowerVote(pm660_l13 1.8V) -> %d", pr);
+		// Configure LPI TLMM (0x15070000) ter_mi2s pins gpio4(CLK), 5(WS), 6(SD0), 7(SD1) -> func4, drv 8.
+		TLinAddr lpi = A64_Io(0x15070000u);
+		if (lpi)
+			{
+			for (TUint32 pin = 4; pin <= 7; ++pin)
+				{
+				volatile TUint32& ctl = *(volatile TUint32*)(lpi + pin * 0x1000u);
+				ctl = (ctl & ~0x1ffu) | (4u << 2) | (3u << 6);
+				}
+			__asm__ __volatile__("dmb sy" ::: "memory");
+			Kern::Printf("[audio] LPI ter_mi2s gpio4..7 muxed func4 drv8 (ctl4=0x%08x)",
+				(unsigned)*(volatile TUint32*)(lpi + 4u * 0x1000u));
+			}
 		NKern::Sleep(Max(1, NKern::TimerTicks(5)));
 		const unsigned int KQup6 = 0x0c1b6000u, KRcg = 0x28020u, KCbcr = 0x28008u;
 		int bi = AthenaQupBusInit(KQup6, KRcg, KCbcr, 22, 23, 3);
