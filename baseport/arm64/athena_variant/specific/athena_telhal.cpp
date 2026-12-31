@@ -357,11 +357,28 @@ namespace
 		Kern::Printf("[audio] AK4376@10 (pdn=1) reg00 -> r=%d val=0x%02x", ar, cid);
 		}
 
+	static void TfaSetPower(TBool aOn)
+		{
+		if (!gAudioProbed)
+			ProbeKey2Audio();
+		unsigned char r9[3] = { 0x09, 0x80, aOn ? (unsigned char)0x48 : (unsigned char)0x49 };
+		int wr = AthenaQupWrite(0x0c1b6000u, 0x34, r9, 3);
+		Kern::Printf("[audio] TFA9892@34 power=%d -> wr=%d (reg09=0x%02x%02x)",
+			(int)aOn, wr, r9[1], r9[2]);
+		}
+
 	static TInt AudioControl(TUint32 aOp, TUint32 aArg)
 		{
 		++gAudioOps;
 		if (aOp == 1)
+			{
 			ProbeKey2Audio();
+			TfaSetPower(ETrue);
+			}
+		else if (aOp == 2)
+			{
+			TfaSetPower(EFalse);
+			}
 		switch (aOp)
 			{
 		case 1: gAudioRun = ETrue; gAudioRoute = (TInt)aArg; break;
