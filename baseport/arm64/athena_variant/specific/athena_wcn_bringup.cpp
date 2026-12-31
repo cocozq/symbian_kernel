@@ -489,12 +489,14 @@ namespace
 			return r;
 			}
 
+#if 0		// Disabled in normal builds to reduce cold-boot overhead; re-enable for /fw regression checks.
 		for (TInt i = 0; i < (TInt)(sizeof(KFixtures) / sizeof(KFixtures[0])); ++i)
 			{
 			r = CheckFixture(KFixtures[i]);
 			if (r != KErrNone)
 				return r;
 			}
+#endif
 
 		// SMEM init (needed by Glink_Start); read item 137 socinfo only, item 134 never touched.
 		r = Smem_Init();
@@ -675,6 +677,7 @@ namespace
 					{
 				case KQrtrTypeData:
 					++dataIn;
+#if 0				// High-volume debug trace disabled in normal builds.
 					{
 					// Compact log of EVERY incoming DATA packet (~100-300 per boot): no port is allowed to swallow an indication silently.
 					const TUint8* d = local + 32;
@@ -684,6 +687,7 @@ namespace
 					Kern::Printf("[qrtr] D t=%u %u:%u->%u:%u sz=%u cf=%u b0=%u id=%x tx=%u",
 						(unsigned)QrtrMonoMs(), srcNode, srcPort, dstNode, dstPort, size, confirm, b0, (unsigned)qid, (unsigned)qtx);
 					}
+#endif
 					WcnServices_OnData(QrtrSendRaw, QrtrTryDirect, srcNode, srcPort, dstPort, local + 32, (TInt)size);
 					break;
 

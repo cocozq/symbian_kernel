@@ -523,6 +523,7 @@ namespace
 			if (r != KErrNone)
 				return r;
 
+#if 0		// Disabled in normal builds: re-reads all ~60 MB from 25 MHz microSD + NC DDR (MBA cryptographically verifies every segment).
 			// Diagnostic read-back check: FNV-1a of source bytes vs DDR bytes read back through NC mapping.
 			TUint32 srcFnv = 0x811c9dc5u, dstFnv = 0x811c9dc5u;
 			if (p.iFilesz)
@@ -555,6 +556,7 @@ namespace
 					}
 				Kern::Printf("[mss] phdr %d readback FNV src=%08x ddr=%08x %s", i, srcFnv, dstFnv, srcFnv == dstFnv ? "MATCH" : "MISMATCH");
 				}
+#endif
 
 			// pil_msa_mba_verify_blob: first blob (code length == 0) also sets code_start and CMD_LOAD_READY.
 			TUint32 preLen = Reg(KRmb + ERmbCodeLength);
