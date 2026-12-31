@@ -2950,7 +2950,7 @@ namespace IpaV26
 			}
 		else if (aM.iTy == KQmiRequest)
 			{
-			if (aM.iId == 0x35 || aM.iId == 0x20)
+			if (aM.iId == 0x35 || aM.iId == 0x20 || aM.iId == 0x23 || aM.iId == 0x27)
 				{
 				TUint8 buf[32], ok4[4] = { 0, 0, 0, 0 };
 				SQmiB b;
@@ -2959,6 +2959,8 @@ namespace IpaV26
 				aSend(KQrtrTypeData, KPortIpa, aSrcNode, aSrcPort, buf, b.Finish());
 				if (aM.iId == 0x35) { gModemReadyInd = ETrue; Kern::Printf("[ipa26] RX DRIVER_INIT_COMPLETE (0x35) -> OK"); }
 				if (aM.iId == 0x20) { gIndReg = ETrue; Kern::Printf("[ipa26] RX INDICATION_REGISTER (0x20) -> OK"); }
+				if (aM.iId == 0x23) { Kern::Printf("[ipa26] RX CONFIG_REQ (0x23) -> OK"); }
+				if (aM.iId == 0x27) { Kern::Printf("[ipa26] RX INSTALL_FILTER_RULE (0x27) -> OK"); }
 				MaybeSendComplete(aSend);
 				}
 			else

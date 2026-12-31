@@ -176,8 +176,13 @@ namespace
 		return EFalse;
 		}
 
+	static TBool gAudioProbed = EFalse;
+	static void ProbeKey2Audio();
+
 	static TInt AudioMem(SIo& aIo)
 		{
+		if (aIo.iA == 0)
+			ProbeKey2Audio();
 		TInt r = A64Mutex_Init(gAudioLock, gAudioInit, _L("AudioMem"), KMutexOrdGeneral0);
 		if (r != KErrNone)
 			return r;
@@ -288,7 +293,6 @@ namespace
 		}
 
 	// ---- T3d: Audio (0x4e18) — KEY2 speaker PA (TFA98xx@34) + headphone DAC (AK4376@10) on i2c_6 (0x0c1b6000).
-	static TBool gAudioProbed = EFalse;
 	static void ProbeKey2Audio()
 		{
 		if (gAudioProbed)
