@@ -21,6 +21,7 @@
 #include <kernel/kern_priv.h>
 #include <platform.h>
 #include "board.h"
+#include "../../common/inc/a64_mutex.h"
 
 TInt WcnFw_Find(const char* aName, TUint64& aSize);			// wcn_fwstore.cpp: /fw on microSD, read-only
 TInt WcnFw_ReadAt(TUint32 aIdx, TUint64 aOffset, TUint32 aLen, TUint8* aBuf);
@@ -150,6 +151,160 @@ namespace
 			}
 		return KErrNone;
 		}
+
+	// ---- T3c: AudioMem (0x4e26) — 256 KiB DMA region for AUDIOD.EXE ringtone/media PCM streaming.
+	// Matches sdm670_assp/qcom_telhal.cpp ABI verbatim.
+	const TUint32 KAudioBytes = 0x40000u;
+	const TInt KAudioPubs = 16;
+	struct SAudioPub { TUint32 iOff, iLen, iTicket, iGen; };
+	static TPhysAddr gAudioPhys;
+	static DPlatChunkHw* gAudioChunk;
+	static TUint32 gAudioTicket, gAudioGen;
+	static SAudioPub gAudioPubs[KAudioPubs];
+	static DMutex* gAudioLock;
+	static NFastMutex gAudioInit;
+	static TBool gAudioRun, gAudioMute;
+	static TInt gAudioRoute = 1, gAudioVol = 7;
+	static TUint32 gAudioOps;
+
+	static TBool AudioBusyAt(TUint32 aOff, TUint32 aLen)
+		{
+		for (TInt i = 0; i < KAudioPubs; ++i)
+			if (gAudioPubs[i].iLen && aOff < gAudioPubs[i].iOff + gAudioPubs[i].iLen && gAudioPubs[i].iOff < aOff + aLen)
+				return ETrue;
+		return EFalse;
+		}
+
+	static TInt AudioMem(SIo& aIo)
+		{
+		TInt r = A64Mutex_Init(gAudioLock, gAudioInit, _L("AudioMem"), KMutexOrdGeneral0);
+		if (r != KErrNone)
+			return r;
+		TUint8* copy = NULL;
+		if (aIo.iA == 1 || aIo.iA == 2 || aIo.iA == 4)
+			if (aIo.iB > KAudioBytes || aIo.iLen > KAudioBytes - aIo.iB)
+				return KErrArgument;
+		if (aIo.iA == 1 || aIo.iA == 4)
+			{
+			NKern::ThreadEnterCS();
+			copy = (TUint8*)Kern::Alloc(aIo.iLen ? aIo.iLen : 1);
+			NKern::ThreadLeaveCS();
+			if (!copy)
+				return KErrNoMemory;
+			if (aIo.iA == 1)
+				kumemget(copy, (const TAny*)aIo.iBuf, aIo.iLen);
+			}
+		NKern::ThreadEnterCS();
+		Kern::MutexWait(*gAudioLock);
+		if (!gAudioChunk && aIo.iA == 0)
+			{
+			r = Epoc::AllocPhysicalRam(KAudioBytes, gAudioPhys);
+			if (r == KErrNone)
+				{
+				r = DPlatChunkHw::New(gAudioChunk, gAudioPhys, KAudioBytes, EMapAttrSupRw | EMapAttrBufferedNC);
+				if (r != KErrNone)
+					Epoc::FreePhysicalRam(gAudioPhys, KAudioBytes);
+				else
+					{
+					memclr((TAny*)gAudioChunk->LinearAddress(), KAudioBytes);
+					Kern::Printf("[audio] AudioMem allocated phys=0x%08x size=0x%x",
+						(unsigned)gAudioPhys, (unsigned)KAudioBytes);
+					}
+				}
+			}
+		if (r == KErrNone && !gAudioChunk)
+			r = KErrNotReady;
+		if (r == KErrNone)
+			switch (aIo.iA)
+				{
+			case 0:
+				aIo.iB = (TUint32)gAudioPhys;
+				aIo.iLen = KAudioBytes;
+				aIo.iBuf = gAudioGen;
+				break;
+			case 1:
+				if (AudioBusyAt(aIo.iB, aIo.iLen))
+					r = KErrInUse;
+				else
+					memcpy((TUint8*)gAudioChunk->LinearAddress() + aIo.iB, copy, aIo.iLen);
+				break;
+			case 2:
+				{
+				TUint32 off = aIo.iLen ? aIo.iB : 0, len = aIo.iLen ? aIo.iLen : KAudioBytes;
+				TInt e = 0;
+				while (e < KAudioPubs && gAudioPubs[e].iLen)
+					++e;
+				if (AudioBusyAt(off, len) || e == KAudioPubs)
+					r = KErrInUse;
+				else
+					{
+					__e32_memory_barrier();
+					if (!++gAudioTicket)
+						++gAudioTicket;
+					gAudioPubs[e].iOff = off;
+					gAudioPubs[e].iLen = len;
+					gAudioPubs[e].iTicket = gAudioTicket;
+					gAudioPubs[e].iGen = gAudioGen;
+					aIo.iB = gAudioTicket;
+					aIo.iLen = len;
+					aIo.iBuf = gAudioGen;
+					}
+				break;
+				}
+			case 3:
+				{
+				r = KErrNotReady;
+				for (TInt e = 0; e < KAudioPubs; ++e)
+					if (gAudioPubs[e].iLen && gAudioPubs[e].iTicket == aIo.iB && gAudioPubs[e].iGen == aIo.iBuf
+						&& aIo.iBuf == gAudioGen)
+						{
+						gAudioPubs[e].iLen = 0;
+						r = KErrNone;
+						break;
+						}
+				break;
+				}
+			case 4:
+				if (AudioBusyAt(aIo.iB, aIo.iLen))
+					r = KErrInUse;
+				else
+					{
+					__e32_memory_barrier();
+					memcpy(copy, (TUint8*)gAudioChunk->LinearAddress() + aIo.iB, aIo.iLen);
+					}
+				break;
+			default:
+				r = KErrArgument;
+				}
+		Kern::MutexSignal(*gAudioLock);
+		NKern::ThreadLeaveCS();
+		if (r == KErrNone && aIo.iA == 4)
+			kumemput((TAny*)aIo.iBuf, copy, aIo.iLen);
+		NKern::ThreadEnterCS();
+		Kern::Free(copy);
+		NKern::ThreadLeaveCS();
+		return r;
+		}
+
+	// ---- T3c: Audio (0x4e18) — codec/amp state tracking for KEY2 (tasha WCD9335 SLIMbus + tfa98xx@34).
+	// Returns KErrNone for ops 1..5 so AUDIOD.EXE advances cleanly; hardware codec/PA init follows in T3d.
+	static TInt AudioControl(TUint32 aOp, TUint32 aArg)
+		{
+		++gAudioOps;
+		switch (aOp)
+			{
+		case 1: gAudioRun = ETrue; gAudioRoute = (TInt)aArg; break;
+		case 2: gAudioRun = EFalse; break;
+		case 3: gAudioRoute = (TInt)aArg; break;
+		case 4: gAudioVol = (TInt)aArg; break;
+		case 5: gAudioMute = (aArg != 0); break;
+		default: break;
+			}
+		if (gAudioOps <= 16 || (aOp >= 1 && aOp <= 5))
+			Kern::Printf("[audio] op=%u arg=%u (run=%d route=%d vol=%d mute=%d)",
+				(unsigned)aOp, (unsigned)aArg, (int)gAudioRun, gAudioRoute, gAudioVol, (int)gAudioMute);
+		return KErrNone;
+		}
 	}
 
 TInt A64Tel_Hal(TInt aFunction, TAny* a1, TAny* a2)
@@ -271,6 +426,21 @@ TInt A64Tel_Hal(TInt aFunction, TAny* a1, TAny* a2)
 		Kern::Free(k);
 		NKern::ThreadLeaveCS();
 		return n;
+		}
+	case 0x4e18:					// Audio (T3c: state tracking for KEY2 tasha + tfa98xx@34)
+		{
+		SIo io;
+		kumemget32(&io, a1, sizeof(io));
+		return AudioControl(io.iA, io.iB);
+		}
+	case 0x4e26:					// AudioMem (T3c: 256 KiB DMA buffer for AUDIOD.EXE)
+		{
+		SIo io;
+		kumemget32(&io, a1, sizeof(io));
+		TInt r = AudioMem(io);
+		if (r == KErrNone)
+			kumemput32(a1, &io, sizeof(io));
+		return r;
 		}
 	case 0x4e24:					// RprocStop
 		return KErrNotSupported;

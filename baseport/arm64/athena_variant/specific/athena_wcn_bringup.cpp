@@ -21,6 +21,7 @@
 TInt AthenaMss_BootModem();
 void AthenaMss_ReserveMdt();
 void AthenaIpa_HwInit();
+TBool Ipa_IsDataReady();
 TInt AthenaRpm_MssReleaseProxy();
 TBool AthenaSd_IsReady();
 TInt AthenaSd_Set25MHz();
@@ -173,9 +174,10 @@ namespace
 	inline TBool IsHubClientPort(TUint32 aPort)
 		{
 		// T2: DMS(0x20), UIM(0x21), NAS(0x22), VOICE(0x23), SSCTL(0x25), WMS(0x27).
-		// Leave WLFW(0x26) to the kernel, and block WDS/WDA/DPM(0x2a..0x2d) until T4 (IPA v2.6L)
-		// to prevent ipa_util.c:1089 IPA Assert crashes.
-		return (aPort >= 0x20 && aPort <= 0x25) || aPort == 0x27;
+		// Leave WLFW(0x26) to the kernel. Allow WDS/WDA/DPM(0x2a..0x2d) only once IPA v2.6L BAM data path is up.
+		if ((aPort >= 0x20 && aPort <= 0x25) || aPort == 0x27)
+			return ETrue;
+		return Ipa_IsDataReady() && aPort >= 0x2a && aPort <= 0x2d;
 		}
 
 	void HubPushPkt(const TUint8* aPkt, TInt aLen)

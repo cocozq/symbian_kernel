@@ -2366,6 +2366,7 @@ void HandleMemshare(const SQmi& aM, TUint32 aSrcNode, TUint32 aSrcPort, TUint32 
 // ------------------------------------------------------------------ Phase T4a: IPA v2.6L (14780000.qcom,ipa)
 // Clocks (RPM_IPA_CLK + AGGR2_NOC_SMMU_CLK), core init, SRAM canaries (ipa_ram_mmap.h), and QMI service 0x31 handshake.
 TInt AthenaRpm_IpaVote();
+extern TInt Smmu_IdentityMap(TUint32 aId, TUint32 aMask);	// athena_wlan_smmu.cpp: anoc2_smmu S1-bypass (IOVA == PA)
 namespace IpaV26
 	{
 	const TUint32 KIpaBase = 0x147c0000u, KIpaMapSize = 0x10000u;	// 0x14780000 + IPA_REG_BASE_OFST_v2_6L (0x40000)
@@ -2379,17 +2380,448 @@ namespace IpaV26
 	const TUint32 KCompDecomp = 0x510u, KCompDecompSz = 512u;
 	const TUint32 KModemMem = 0x714u, KModemMemSz = 6376u;
 	const TUint32 KEndOfst = 0x1ffcu;
-	const TUint32 KWanConsEp = 5u;
+	// ipa_utils.c IPA_2_6L endpoint mapping
+	const TUint32 KCmdProdEp = 3u, KWanProdEp = 4u, KWanConsEp = 5u;
+
+	// BAM v1.7.0 register offsets (Linux drivers/dma/qcom/bam_dma.c bam_v1_7_reg_info)
+	const TUint32 KBamCtrl = 0x00000u, KBamRev = 0x01000u, KBamNumPipes = 0x01008u, KBamCnfg = 0x0007cu;
+	inline TUint32 BamPCtrl(TUint32 p) { return 0x13000u + 0x1000u * p; }
+	inline TUint32 BamPRst(TUint32 p) { return 0x13004u + 0x1000u * p; }
+	inline TUint32 BamPIrqStts(TUint32 p) { return 0x13010u + 0x1000u * p; }
+	inline TUint32 BamPIrqClr(TUint32 p) { return 0x13014u + 0x1000u * p; }
+	inline TUint32 BamPIrqEn(TUint32 p) { return 0x13018u + 0x1000u * p; }
+	inline TUint32 BamPSwOfsts(TUint32 p) { return 0x13800u + 0x1000u * p; }
+	inline TUint32 BamPEvntReg(TUint32 p) { return 0x13818u + 0x1000u * p; }
+	inline TUint32 BamPDescAddr(TUint32 p) { return 0x1381cu + 0x1000u * p; }
+	inline TUint32 BamPFifoSizes(TUint32 p) { return 0x13820u + 0x1000u * p; }
+	const TUint32 KP_En = 0x02u, KP_DirRx = 0x08u, KP_SysMode = 0x20u;
+	const TUint16 KDescEot = 0x4000u, KDescCmd = 0x0800u;
+
+	// IPA v2.0/v2.6L endpoint init registers (ipa_reg.h, relative to 0x147c0000)
+	inline TUint32 EpCtrl(TUint32 n) { return 0x070u + 4u * n; }
+	inline TUint32 EpCfg(TUint32 n) { return 0x0c0u + 4u * n; }
+	inline TUint32 EpNat(TUint32 n) { return 0x120u + 4u * n; }
+	inline TUint32 EpHdr(TUint32 n) { return 0x170u + 4u * n; }
+	inline TUint32 EpHdrExt(TUint32 n) { return 0x1c0u + 4u * n; }
+	inline TUint32 EpHdrMetaMask(TUint32 n) { return 0x220u + 4u * n; }
+	inline TUint32 EpMode(TUint32 n) { return 0x2c0u + 4u * n; }
+	inline TUint32 EpAggr(TUint32 n) { return 0x320u + 4u * n; }
+	inline TUint32 EpHolEn(TUint32 n) { return 0x3c0u + 4u * n; }
+	inline TUint32 EpDeaggr(TUint32 n) { return 0x470u + 4u * n; }
+	inline TUint32 EpStatus(TUint32 n) { return 0x4c0u + 4u * n; }
+
+	// Immediate command opcodes (ipa_hw_defs.h)
+	const TUint16 KCmdV4FltInit = 3, KCmdV6FltInit = 4, KCmdV4RtInit = 7, KCmdV6RtInit = 8, KCmdHdrInitLocal = 9;
+
+	struct SBamDesc { TUint32 iAddr; TUint16 iSize; TUint16 iFlags; };	// 8 bytes hardware descriptor
+
+	struct SDmaBuf
+		{
+		DPlatChunkHw* iChunk;
+		TUint8* iLin;
+		TUint32 iPhys;
+		TUint32 iSize;
+		};
+
+	TBool AllocDma(SDmaBuf& aBuf, TUint32 aSize)
+		{
+		TPhysAddr phys = 0;
+		NKern::ThreadEnterCS();
+		TInt r = Epoc::AllocPhysicalRam((TInt)aSize, phys, 12);
+		NKern::ThreadLeaveCS();
+		if (r != KErrNone || !phys || (TUint64)phys + aSize > 0x100000000ull)
+			return EFalse;
+		aBuf.iPhys = (TUint32)phys;
+		aBuf.iSize = aSize;
+		aBuf.iLin = MapPersistent(aBuf.iPhys, aSize, aBuf.iChunk);
+		if (!aBuf.iLin)
+			return EFalse;
+		memclr(aBuf.iLin, aSize);
+		return ETrue;
+		}
+
+	const TInt KDescCount = 64;		// 64 * 8 = 512 B per pipe
+	const TInt KDescFifoBytes = KDescCount * 8;
+	const TInt KTxSlots = 32, KTxSlotSz = 2048;
+	const TInt KRxBufs = 32, KRxBufSz = 4096;
+	const TInt KIpMax = 1500, KRxPkts = 64, KTxPkts = 32;
+
+	struct SBamPipe
+		{
+		TUint32 iEp;
+		TBool iIsRx;
+		SDmaBuf iRing;
+		TUint32 iWriteOff;		// byte offset of next free descriptor slot (0..KDescFifoBytes-8)
+		TUint32 iReadOff;		// last processed HW consumer offset
+		};
 
 	TBool gHwUp = EFalse;
 	TBool gBamUp = EFalse;
+	TBool gDataReady = EFalse;
 	TBool gModemUp = EFalse, gInitDriverAck = EFalse, gModemReadyInd = EFalse, gIndReg = EFalse, gCompleteSent = EFalse;
 	TUint32 gModemNode = 0, gModemPort = 0;
 	TUint16 gTxn = 0;
 	DPlatChunkHw* gChunk = NULL;
 	DPlatChunkHw* gBamChunk = NULL;
+	TUint8* gIpaBase = NULL;
+	TUint8* gBamBase = NULL;
+
+	SBamPipe gCmdPipe = { KCmdProdEp, EFalse, { NULL, NULL, 0, 0 }, 0, 0 };
+	SBamPipe gTxPipe  = { KWanProdEp, EFalse, { NULL, NULL, 0, 0 }, 0, 0 };
+	SBamPipe gRxPipe  = { KWanConsEp, ETrue,  { NULL, NULL, 0, 0 }, 0, 0 };
+	SDmaBuf gTblDma = { NULL, NULL, 0, 0 };
+	SDmaBuf gTxDma  = { NULL, NULL, 0, 0 };
+	SDmaBuf gRxDma  = { NULL, NULL, 0, 0 };
+
+	// CellLink (0x4e2b) state and packet queues (matching sdm670_assp/qcom_ipa.cpp)
+	NFastMutex gCellLock;
+	TBool gStarted = EFalse;
+	TUint8 gMux = 0;
+	TUint32 gTeardowns = 0, gRxPkts = 0, gTxPkts = 0, gRxDrops = 0, gTxDrops = 0;
+	TUint8 gRxQ[KRxPkts][KIpMax], gTxQ[KTxPkts][KIpMax];
+	TUint16 gRxQLen[KRxPkts], gTxQLen[KTxPkts];
+	TInt gRxQHead = 0, gRxQCount = 0, gTxQHead = 0, gTxQCount = 0;
+	TUint32 gTxInFlight = 0;
+	DThread* gNotifyThread = NULL;
+	TRequestStatus* gNotifyStatus = NULL;
+	TBool gNotifyDue = EFalse;
 
 	inline volatile TUint32& Reg(TUint8* aBase, TUint32 aOff) { return *(volatile TUint32*)(aBase + aOff); }
+
+	TBool PipeInit(SBamPipe& aPipe)
+		{
+		if (!gBamBase || !AllocDma(aPipe.iRing, 4096))
+			return EFalse;
+		TUint32 p = aPipe.iEp;
+		Kern::Printf("[ipa26-bam] PipeInit EP%u: desc=0x%08x sz=%d isRx=%d",
+			(unsigned)p, (unsigned)aPipe.iRing.iPhys, KDescFifoBytes, (int)aPipe.iIsRx);
+		// Disable + reset pipe
+		Reg(gBamBase, BamPCtrl(p)) = 0;
+		Dmb();
+		Reg(gBamBase, BamPRst(p)) = 1;
+		Dmb();
+		Reg(gBamBase, BamPRst(p)) = 0;
+		Dmb();
+		// Clear and mask all pipe IRQs (pure polling mode)
+		Reg(gBamBase, BamPIrqEn(p)) = 0;
+		Reg(gBamBase, BamPIrqClr(p)) = 0xffffffffu;
+		// Program descriptor FIFO base and size (in bytes)
+		Reg(gBamBase, BamPDescAddr(p)) = aPipe.iRing.iPhys;
+		Reg(gBamBase, BamPFifoSizes(p)) = (TUint32)KDescFifoBytes;
+		aPipe.iWriteOff = 0;
+		aPipe.iReadOff = 0;
+		Dmb();
+		// Enable pipe in system mode
+		TUint32 ctrl = KP_En | KP_SysMode | (aPipe.iIsRx ? KP_DirRx : 0u);
+		Reg(gBamBase, BamPCtrl(p)) = ctrl;
+		Dmb();
+		Kern::Printf("[ipa26-bam] PipeInit EP%u OK (p_ctrl=0x%08x)", (unsigned)p, (unsigned)Reg(gBamBase, BamPCtrl(p)));
+		return ETrue;
+		}
+
+	inline void PipePush(SBamPipe& aPipe, TUint32 aAddr, TUint16 aSize, TUint16 aFlags)
+		{
+		SBamDesc* ring = (SBamDesc*)aPipe.iRing.iLin;
+		TUint32 idx = aPipe.iWriteOff / sizeof(SBamDesc);
+		ring[idx].iAddr = aAddr;
+		ring[idx].iSize = aSize;
+		ring[idx].iFlags = aFlags;
+		aPipe.iWriteOff = (aPipe.iWriteOff + sizeof(SBamDesc)) % (TUint32)KDescFifoBytes;
+		}
+
+	inline void PipeDoorbell(SBamPipe& aPipe)
+		{
+		Dmb();
+		Reg(gBamBase, BamPEvntReg(aPipe.iEp)) = aPipe.iWriteOff;
+		}
+
+	TBool RunTableInitCmds()
+		{
+		if (!AllocDma(gTblDma, 4096))
+			return EFalse;
+		// Zero-filled header/routing/filter init payloads in DMA RAM (matching ipa_v2_6L layout)
+		TUint32 p = gTblDma.iPhys;
+		// Offset 0x000: header table (8B zero), 0x100: cmd payloads (each 8B, ipa_hw_defs.h)
+		TUint8* c = gTblDma.iLin + 0x100;
+		// [0] IPA_HDR_INIT_LOCAL (9): src_addr=p, size=8, dst_addr=KModemHdr
+		Wr32(c + 0, p);
+		Wr32(c + 4, 8u | (KModemHdr << 12));
+		// [1] IPA_IP_V4_ROUTING_INIT (7): addr=p, size=0, sram=KV4Rt
+		Wr32(c + 16, p);
+		Wr32(c + 20, KV4Rt << 12);
+		// [2] IPA_IP_V6_ROUTING_INIT (8): addr=p, size=0, sram=KV6Rt
+		Wr32(c + 32, p);
+		Wr32(c + 36, KV6Rt << 16);
+		// [3] IPA_IP_V4_FILTER_INIT (3): addr=p, size=0, sram=KV4Flt
+		Wr32(c + 48, p);
+		Wr32(c + 52, KV4Flt << 12);
+		// [4] IPA_IP_V6_FILTER_INIT (4): addr=p, size=0, sram=KV6Flt
+		Wr32(c + 64, p);
+		Wr32(c + 68, KV6Flt << 16);
+		Dmb();
+
+		const TUint16 ops[5] = { KCmdHdrInitLocal, KCmdV4RtInit, KCmdV6RtInit, KCmdV4FltInit, KCmdV6FltInit };
+		for (TInt i = 0; i < 5; ++i)
+			PipePush(gCmdPipe, p + 0x100u + (TUint32)i * 16u, ops[i], KDescCmd | KDescEot);
+		TUint32 target = gCmdPipe.iWriteOff;
+		Kern::Printf("[ipa26-bam] EP3 ringing doorbell target=0x%x cmd_dma=0x%08x",
+			(unsigned)target, (unsigned)p);
+		PipeDoorbell(gCmdPipe);
+
+		TUint32 sw = 0;
+		for (TInt t = 0; t < 50; ++t)
+			{
+			sw = Reg(gBamBase, BamPSwOfsts(KCmdProdEp)) & 0xffffu;
+			if (sw == target)
+				{
+				Kern::Printf("[ipa26-bam] EP3 table init cmds DONE (sw=0x%x == target=0x%x)", (unsigned)sw, (unsigned)target);
+				return ETrue;
+				}
+			NKern::Sleep(Max(1, NKern::TimerTicks(1)));
+			}
+		Kern::Printf("[ipa26-bam] EP3 table init TIMEOUT (sw=0x%x target=0x%x irq=0x%08x p_ctrl=0x%08x)",
+			(unsigned)sw, (unsigned)target,
+			(unsigned)Reg(gBamBase, BamPIrqStts(KCmdProdEp)),
+			(unsigned)Reg(gBamBase, BamPCtrl(KCmdProdEp)));
+		return EFalse;
+		}
+
+	void ProgramDataEndpoints()
+		{
+		// EP4 (APPS_LAN_WAN_PROD, TX): QMAP 4-byte header, basic mode, no checksum offload
+		Reg(gIpaBase, EpCtrl(KWanProdEp)) &= ~2u;
+		Reg(gIpaBase, EpCfg(KWanProdEp)) = 0;
+		Reg(gIpaBase, EpNat(KWanProdEp)) = 0;
+		Reg(gIpaBase, EpHdr(KWanProdEp)) = 0x44u;			// 4B hdr, metadata at off 0
+		Reg(gIpaBase, EpHdrExt(KWanProdEp)) = 1u;			// big-endian
+		Reg(gIpaBase, EpMode(KWanProdEp)) = 0;				// basic
+		Reg(gIpaBase, EpAggr(KWanProdEp)) = 0;				// bypass
+		Reg(gIpaBase, EpDeaggr(KWanProdEp)) = 0;
+		Reg(gIpaBase, EpStatus(KWanProdEp)) = 0;
+
+		// EP5 (APPS_WAN_CONS, RX): QMAP 4-byte header, mux id at 1, length at 2, no HOLB drop
+		Reg(gIpaBase, EpCtrl(KWanConsEp)) &= ~1u;
+		Reg(gIpaBase, EpCfg(KWanConsEp)) = 0;
+		Reg(gIpaBase, EpHdr(KWanConsEp)) = 0x002800c4u;		// 4B hdr, mux@1, len@2
+		Reg(gIpaBase, EpHdrExt(KWanConsEp)) = 0x0bu;		// BE, pad field, len incl pad
+		Reg(gIpaBase, EpHdrMetaMask(KWanConsEp)) = 0xff000000u;
+		Reg(gIpaBase, EpAggr(KWanConsEp)) = 0;				// single-packet RX first (safe bring-up)
+		Reg(gIpaBase, EpHolEn(KWanConsEp)) = 0;
+		Reg(gIpaBase, EpStatus(KWanConsEp)) = 0;
+		Dmb();
+		}
+
+	void InitDataPipes()
+		{
+		if (!gBamBase || !gIpaBase)
+			return;
+		TInt sr0 = Smmu_IdentityMap(0x19c0u, 0);
+		TInt sr1 = Smmu_IdentityMap(0x19c2u, 0);
+		Kern::Printf("[ipa26-bam] anoc2_smmu S1-bypass 0x19c0->%d 0x19c2->%d", sr0, sr1);
+		if (!PipeInit(gCmdPipe))
+			{
+			Kern::Printf("[ipa26-bam] PipeInit(EP3) failed");
+			return;
+			}
+		TBool cmdOk = RunTableInitCmds();
+		if (!cmdOk)
+			{
+			Kern::Printf("[ipa26-bam] keeping DataReady=0 until EP3 completes");
+			return;
+			}
+		if (!AllocDma(gTxDma, (TUint32)(KTxSlots * KTxSlotSz)) ||
+			!AllocDma(gRxDma, (TUint32)(KRxBufs * KRxBufSz)))
+			{
+			Kern::Printf("[ipa26-bam] AllocDma for TX/RX failed");
+			return;
+			}
+		if (!PipeInit(gTxPipe) || !PipeInit(gRxPipe))
+			{
+			Kern::Printf("[ipa26-bam] PipeInit(EP4/EP5) failed");
+			return;
+			}
+		ProgramDataEndpoints();
+		// Pre-post all KRxBufs RX descriptors onto EP5
+		for (TInt i = 0; i < KRxBufs; ++i)
+			PipePush(gRxPipe, gRxDma.iPhys + (TUint32)(i * KRxBufSz), (TUint16)KRxBufSz, KDescEot);
+		PipeDoorbell(gRxPipe);
+		gDataReady = ETrue;
+		Kern::Printf("[ipa26-bam] *** DATA PATH UP! EP3/EP4/EP5 armed, %d RX bufs posted, DataReady=1 ***", KRxBufs);
+		}
+
+	void NotifyComplete(DThread* aThread, TRequestStatus* aStatus, TInt aReason)
+		{
+		Kern::RequestComplete(aThread, aStatus, aReason);
+		NKern::ThreadEnterCS();
+		aThread->Close(NULL);
+		NKern::ThreadLeaveCS();
+		}
+
+	void Notify()
+		{
+		NKern::FMWait(&gCellLock);
+		DThread* t = gNotifyDue ? gNotifyThread : NULL;
+		TRequestStatus* s = gNotifyStatus;
+		if (t)
+			gNotifyThread = NULL, gNotifyStatus = NULL, gNotifyDue = EFalse;
+		NKern::FMSignal(&gCellLock);
+		if (t)
+			NotifyComplete(t, s, KErrNone);
+		}
+
+	TInt Notice(TBool aArm, DThread* aThread, TRequestStatus* aStatus)
+		{
+		if (aArm)
+			{
+			if (!aStatus)
+				return KErrArgument;
+			NKern::ThreadEnterCS();
+			aThread->Open();
+			NKern::ThreadLeaveCS();
+			NKern::FMWait(&gCellLock);
+			DThread* dead = gNotifyThread && gNotifyThread->iExitType != EExitPending ? gNotifyThread : NULL;
+			if (dead)
+				gNotifyThread = NULL;
+			TBool busy = gNotifyThread != NULL;
+			if (!busy)
+				gNotifyThread = aThread, gNotifyStatus = aStatus, gNotifyDue |= gRxQCount != 0;
+			NKern::FMSignal(&gCellLock);
+			if (dead)
+				{
+				NKern::ThreadEnterCS();
+				dead->Close(NULL);
+				NKern::ThreadLeaveCS();
+				}
+			if (busy)
+				{
+				NKern::ThreadEnterCS();
+				aThread->Close(NULL);
+				NKern::ThreadLeaveCS();
+				return KErrInUse;
+				}
+			Notify();
+			return KErrNone;
+			}
+		NKern::FMWait(&gCellLock);
+		TBool mine = gNotifyThread == aThread;
+		TRequestStatus* s = gNotifyStatus;
+		if (mine)
+			gNotifyThread = NULL, gNotifyStatus = NULL;
+		NKern::FMSignal(&gCellLock);
+		if (mine)
+			NotifyComplete(aThread, s, KErrCancel);
+		return KErrNone;
+		}
+
+	void DeaggregateQmap(const TUint8* aP, TUint32 aLen)
+		{
+		TUint32 off = 0;
+		while (off + 4 <= aLen)
+			{
+			const TUint8* h = aP + off;
+			TUint32 len = ((TUint32)h[2] << 8) | h[3];
+			TUint32 pad = h[0] & 0x3fu;
+			NKern::FMWait(&gCellLock);
+			if (!len || off + 4 + len > aLen)
+				{
+				++gRxDrops;
+				NKern::FMSignal(&gCellLock);
+				break;
+				}
+			if (h[0] & 0x80u)
+				{}		// QMAP command
+			else if (h[1] != gMux || len <= pad || len - pad > (TUint32)KIpMax || gRxQCount == KRxPkts)
+				++gRxDrops;
+			else
+				{
+				TInt slot = (gRxQHead + gRxQCount++) % KRxPkts;
+				memcpy(gRxQ[slot], h + 4, len - pad);
+				gRxQLen[slot] = (TUint16)(len - pad);
+				++gRxPkts;
+				gNotifyDue = ETrue;
+				}
+			NKern::FMSignal(&gCellLock);
+			off += 4 + len;
+			}
+		}
+
+	void PollData()
+		{
+		if (!gDataReady || !gBamBase)
+			return;
+		NKern::FMWait(&gCellLock);
+		TBool started = gStarted;
+		TUint8 mux = gMux;
+		NKern::FMSignal(&gCellLock);
+		if (!started)
+			return;
+
+		// 1. Reclaim completed TX descriptors on EP4 (masked & bounded so HW garbage can never hang)
+		TUint32 txSw = Reg(gBamBase, BamPSwOfsts(KWanProdEp)) & 0xfff8u;
+		for (TInt guard = 0; guard < KDescCount && gTxPipe.iReadOff != txSw && txSw < (TUint32)KDescFifoBytes; ++guard)
+			{
+			gTxPipe.iReadOff = (gTxPipe.iReadOff + sizeof(SBamDesc)) % (TUint32)KDescFifoBytes;
+			if (gTxInFlight)
+				--gTxInFlight;
+			}
+
+		// 2. Drain completed RX descriptors on EP5 (masked & bounded)
+		TUint32 rxSw = Reg(gBamBase, BamPSwOfsts(KWanConsEp)) & 0xfff8u;
+		TBool rxDoorbell = EFalse;
+		static TUint8 sRxCopy[KRxBufSz] __attribute__((aligned(16)));
+		for (TInt guard = 0; guard < KDescCount && gRxPipe.iReadOff != rxSw && rxSw < (TUint32)KDescFifoBytes; ++guard)
+			{
+			TUint32 idx = gRxPipe.iReadOff / sizeof(SBamDesc);
+			SBamDesc* ring = (SBamDesc*)gRxPipe.iRing.iLin;
+			Dmb();
+			TUint16 n = ring[idx].iSize;
+			TUint32 bufIdx = (ring[idx].iAddr - gRxDma.iPhys) / (TUint32)KRxBufSz;
+			if (bufIdx < (TUint32)KRxBufs && n >= 4 && n <= (TUint16)KRxBufSz)
+				{
+				memcpy(sRxCopy, gRxDma.iLin + bufIdx * KRxBufSz, (n + 15u) & ~15u);
+				DeaggregateQmap(sRxCopy, n);
+				}
+			if (bufIdx < (TUint32)KRxBufs)
+				{
+				PipePush(gRxPipe, gRxDma.iPhys + bufIdx * (TUint32)KRxBufSz, (TUint16)KRxBufSz, KDescEot);
+				rxDoorbell = ETrue;
+				}
+			gRxPipe.iReadOff = (gRxPipe.iReadOff + sizeof(SBamDesc)) % (TUint32)KDescFifoBytes;
+			}
+		if (rxDoorbell)
+			PipeDoorbell(gRxPipe);
+
+		// 3. Submit queued uplink IP packets on EP4 with 4-byte QMAP header
+		TBool txDoorbell = EFalse;
+		while (gTxInFlight < (TUint32)KTxSlots)
+			{
+			TUint32 slotIdx = gTxPipe.iWriteOff / sizeof(SBamDesc);
+			TUint8* slot = gTxDma.iLin + (slotIdx % (TUint32)KTxSlots) * KTxSlotSz;
+			NKern::FMWait(&gCellLock);
+			TInt n = gTxQCount ? gTxQLen[gTxQHead] : 0;
+			if (n)
+				{
+				slot[0] = 0;
+				slot[1] = mux;
+				slot[2] = (TUint8)(n >> 8);
+				slot[3] = (TUint8)n;
+				memcpy(slot + 4, gTxQ[gTxQHead], n);
+				gTxQHead = (gTxQHead + 1) % KTxPkts;
+				--gTxQCount;
+				++gTxPkts;
+				}
+			NKern::FMSignal(&gCellLock);
+			if (!n)
+				break;
+			PipePush(gTxPipe, gTxDma.iPhys + (slotIdx % (TUint32)KTxSlots) * (TUint32)KTxSlotSz,
+				(TUint16)(n + 4), KDescEot);
+			++gTxInFlight;
+			txDoorbell = ETrue;
+			}
+		if (txDoorbell)
+			PipeDoorbell(gTxPipe);
+		Notify();
+		}
 
 	void InitHw()
 		{
@@ -2406,6 +2838,7 @@ namespace IpaV26
 			return;
 			}
 		TUint8* base = (TUint8*)gChunk->LinearAddress();
+		gIpaBase = base;
 		Kern::Printf("[ipa26] mapped 0x%x+%x -> va=%08x, reading VERSION (read-only first)...",
 			(unsigned)KIpaBase, (unsigned)KIpaMapSize, (unsigned)base);
 		TUint32 verPre = Reg(base, KOffVersion);
@@ -2433,21 +2866,26 @@ namespace IpaV26
 		Kern::Printf("[ipa26] IPA v2.6L UP! ver=0x%08x bam_cnfg=0x%08x bcr=0x%08x (12 SRAM canaries written)",
 			(unsigned)verPre, (unsigned)Reg(base, KOffBamCnfg), (unsigned)Reg(base, KOffBcr));
 
-		// T4b-1: read-only BAM v1.7 probe at DTB bam-base (0x14784000)
+		// T4b-2: BAM v1.7 probe using exact bam_v1_7_reg_info offsets (rev=0x1000, num_pipes=0x1008)
 		NKern::ThreadEnterCS();
 		TInt br = DPlatChunkHw::New(gBamChunk, KBamBase, KBamMapSize, EMapAttrSupRw | EMapAttrFullyBlocking);
 		NKern::ThreadLeaveCS();
 		if (br == KErrNone && gBamChunk)
 			{
 			TUint8* bam = (TUint8*)gBamChunk->LinearAddress();
-			TUint32 bCtrl = Reg(bam, 0x00), bRev = Reg(bam, 0x04), bNp = Reg(bam, 0x3c), bCnfg = Reg(bam, 0x7c);
-			TUint32 p2 = Reg(bam, 0x13000 + 2 * 0x1000), p3 = Reg(bam, 0x13000 + 3 * 0x1000);
-			TUint32 p4 = Reg(bam, 0x13000 + 4 * 0x1000), p5 = Reg(bam, 0x13000 + 5 * 0x1000);
-			gBamUp = (bRev != 0);
-			Kern::Printf("[ipa26-bam] ctrl=0x%08x rev=0x%08x num_pipes=0x%08x cnfg=0x%08x",
-				(unsigned)bCtrl, (unsigned)bRev, (unsigned)bNp, (unsigned)bCnfg);
+			gBamBase = bam;
+			TUint32 bCtrl = Reg(bam, KBamCtrl), bRev = Reg(bam, KBamRev);
+			TUint32 bNp = Reg(bam, KBamNumPipes), bCnfg = Reg(bam, KBamCnfg);
+			TUint32 p2 = Reg(bam, BamPCtrl(2)), p3 = Reg(bam, BamPCtrl(3));
+			TUint32 p4 = Reg(bam, BamPCtrl(4)), p5 = Reg(bam, BamPCtrl(5));
+			gBamUp = (bRev != 0 && bRev != 0xffffffffu && (bNp & 0xffu) >= 6u);
+			Kern::Printf("[ipa26-bam] ctrl=0x%08x rev=0x%08x num_pipes=0x%08x cnfg=0x%08x (up=%d)",
+				(unsigned)bCtrl, (unsigned)bRev, (unsigned)bNp, (unsigned)bCnfg, (int)gBamUp);
 			Kern::Printf("[ipa26-bam] p_ctrl[2..5]=%08x %08x %08x %08x",
 				(unsigned)p2, (unsigned)p3, (unsigned)p4, (unsigned)p5);
+			// Only arm pipes after verifying EE0 owns >= 6 pipes and BAM_REVISION looks valid.
+			if (gBamUp)
+				InitDataPipes();
 			}
 		else
 			Kern::Printf("[ipa26-bam] map 0x%x+%x failed r=%d", (unsigned)KBamBase, (unsigned)KBamMapSize, br);
@@ -2532,9 +2970,9 @@ namespace IpaV26
 	}
 
 void AthenaIpa_HwInit() { IpaV26::InitHw(); }
+TBool Ipa_IsDataReady() { return IpaV26::gDataReady; }
 
-// T4b-1: Export 0x4e2b CellLink ABI (matching sdm670_assp/qcom_ipa.cpp Ipa_CellLinkHal).
-// op 1 (status) reports DataReady=0 until T4b-2 BAM TX/RX pipes are armed, keeping NEONET/MODEMD safe.
+// T4b-2: Complete 0x4e2b CellLink ABI (matching sdm670_assp/qcom_ipa.cpp Ipa_CellLinkHal verbatim).
 TInt Ipa_CellLinkHal(TAny* a1, TAny* a2)
 	{
 	TInt op = (TInt)(TLinAddr)a1;
@@ -2542,17 +2980,106 @@ TInt Ipa_CellLinkHal(TAny* a1, TAny* a2)
 	if (op == 1)
 		{
 		TUint8 b[24];
-		memclr(b, sizeof(b));
-		b[0] = 0;				// DataReady (0 until BAM TX/RX pipes armed)
-		b[1] = 0;				// Started
-		b[2] = 0;				// Mux
-		b[3] = 1;				// layout version 1
+		NKern::FMWait(&IpaV26::gCellLock);
+		b[0] = (TUint8)IpaV26::gDataReady;
+		b[1] = (TUint8)IpaV26::gStarted;
+		b[2] = IpaV26::gMux;
+		b[3] = 1;
+		TUint32 w[5] = { IpaV26::gTeardowns, IpaV26::gRxPkts, IpaV26::gTxPkts, IpaV26::gRxDrops, IpaV26::gTxDrops };
+		NKern::FMSignal(&IpaV26::gCellLock);
+		memcpy(b + 4, w, sizeof(w));
 		TInt max = Kern::ThreadGetDesMaxLength(t, a2);
 		if (max < 4)
 			return KErrArgument;
 		return Kern::ThreadDesWrite(t, a2, TPtrC8(b, Min(max, (TInt)sizeof(b))), 0, KChunkShiftBy0, NULL);
 		}
-	return KErrNotReady;
+	if (!IpaV26::gDataReady)
+		return KErrNotReady;
+	if (op == 10 || op == 11)
+		return IpaV26::Notice(op == 10, t, (TRequestStatus*)a2);
+	if (op == 2 || op == 3)
+		{
+		TInt mux = (TInt)(TLinAddr)a2;
+		if (op == 2 && (mux < 1 || mux > 254))
+			return KErrArgument;
+		NKern::FMWait(&IpaV26::gCellLock);
+		TInt r = KErrNone;
+		if (op == 2)
+			{
+			if (IpaV26::gStarted)
+				r = (IpaV26::gMux == (TUint8)mux) ? KErrNone : KErrInUse;
+			else
+				{
+				IpaV26::gStarted = ETrue;
+				IpaV26::gMux = (TUint8)mux;
+				IpaV26::gNotifyDue = ETrue;
+				Kern::Printf("[ipa26-bam] CellLink started, mux=%d", mux);
+				}
+			}
+		else
+			{
+			IpaV26::gStarted = EFalse;
+			IpaV26::gMux = 0;
+			IpaV26::gRxQCount = 0;
+			IpaV26::gTxDrops += (TUint32)IpaV26::gTxQCount;
+			IpaV26::gTxQCount = 0;
+			IpaV26::gNotifyDue = ETrue;
+			}
+		NKern::FMSignal(&IpaV26::gCellLock);
+		IpaV26::Notify();
+		return r;
+		}
+	if (op != 8 && op != 9)
+		return KErrArgument;
+	NKern::ThreadEnterCS();
+	TUint8* buf = (TUint8*)Kern::Alloc(IpaV26::KIpMax);
+	NKern::ThreadLeaveCS();
+	if (!buf)
+		return KErrNoMemory;
+	TInt r = KErrNone, n = 0;
+	if (op == 8)
+		{
+		NKern::FMWait(&IpaV26::gCellLock);
+		if (IpaV26::gRxQCount)
+			{
+			n = IpaV26::gRxQLen[IpaV26::gRxQHead];
+			memcpy(buf, IpaV26::gRxQ[IpaV26::gRxQHead], n);
+			IpaV26::gRxQHead = (IpaV26::gRxQHead + 1) % IpaV26::KRxPkts;
+			--IpaV26::gRxQCount;
+			}
+		NKern::FMSignal(&IpaV26::gCellLock);
+		r = !n ? KErrNotReady : Kern::ThreadDesWrite(t, a2, TPtrC8(buf, n), 0, KChunkShiftBy0, NULL);
+		}
+	else
+		{
+		n = a2 ? Kern::ThreadGetDesLength(t, a2) : 0;
+		TPtr8 des(buf, IpaV26::KIpMax);
+		if (n < 20 || n > IpaV26::KIpMax || Kern::ThreadDesRead(t, a2, des, 0, KChunkShiftBy0) != KErrNone ||
+			((buf[0] >> 4) != 4 && (buf[0] >> 4) != 6))
+			r = KErrArgument;
+		else
+			{
+			NKern::FMWait(&IpaV26::gCellLock);
+			if (!IpaV26::gStarted)
+				r = KErrNotReady;
+			else if (IpaV26::gTxQCount == IpaV26::KTxPkts)
+				{
+				r = KErrOverflow;
+				++IpaV26::gTxDrops;
+				}
+			else
+				{
+				TInt slot = (IpaV26::gTxQHead + IpaV26::gTxQCount++) % IpaV26::KTxPkts;
+				memcpy(IpaV26::gTxQ[slot], buf, n);
+				IpaV26::gTxQLen[slot] = (TUint16)n;
+				}
+			NKern::FMSignal(&IpaV26::gCellLock);
+			}
+		}
+	NKern::ThreadEnterCS();
+	Kern::Free(buf);
+	NKern::ThreadLeaveCS();
+	return r;
 	}
 
 // ------------------------------------------------------------------ Phase T1: Read-only Telephony QMI probe (DMS/UIM/NAS/PDC)
@@ -3053,6 +3580,7 @@ void WcnServices_Tick(TWcnQrtrSendFn aSend, TWcnQrtrTryFn aTry)
 	{
 	if (!aSend || !aTry)
 		return;
+	IpaV26::PollData();
 	PumpTftp(aSend, aTry, 16);
 	TickWlfw(aSend);
 	TickW2(aSend);
