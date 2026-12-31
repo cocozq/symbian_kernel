@@ -2589,6 +2589,7 @@ namespace IpaV26
 	void ProgramDataEndpoints()
 		{
 		// EP4 (APPS_LAN_WAN_PROD, TX): QMAP 4-byte header, basic mode, no checksum offload
+		// ipa_utils.c IPA_2_6L: modem Q6_LAN_CONS = 8
 		Reg(gIpaBase, EpCtrl(KWanProdEp)) &= ~2u;
 		Reg(gIpaBase, EpCfg(KWanProdEp)) = 0;
 		Reg(gIpaBase, EpNat(KWanProdEp)) = 0;
@@ -2597,7 +2598,7 @@ namespace IpaV26
 		Reg(gIpaBase, EpMode(KWanProdEp)) = 0;				// basic
 		Reg(gIpaBase, EpAggr(KWanProdEp)) = 0;				// bypass
 		Reg(gIpaBase, EpDeaggr(KWanProdEp)) = 0;
-		Reg(gIpaBase, EpStatus(KWanProdEp)) = 0;
+		Reg(gIpaBase, EpStatus(KWanProdEp)) = 1u | (8u << 1);	// STATUS_EN -> Q6_LAN_CONS (8)
 
 		// EP5 (APPS_WAN_CONS, RX): QMAP 4-byte header, mux id at 1, length at 2, no HOLB drop
 		Reg(gIpaBase, EpCtrl(KWanConsEp)) &= ~1u;

@@ -996,6 +996,12 @@ namespace
 					++dataIn;
 					if (IsHubClientPort(dstPort))
 						{
+						if (dstPort >= 0x2a && dstPort <= 0x2d && size >= 7)
+							Kern::Printf("[hub-data] RX port=0x%x ty=%u txn=%u id=0x%x len=%u",
+								(unsigned)dstPort, (unsigned)local[32],
+								(unsigned)(local[33] | (local[34] << 8)),
+								(unsigned)(local[35] | (local[36] << 8)),
+								(unsigned)size);
 						WriteLe32(local + 16, 0);	// confirm_rx already handled by kernel
 						HubPushPkt(local, (TInt)(32 + size));
 						break;
@@ -1220,6 +1226,12 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 		{
 		if (!IsHubClientPort(srcPort))
 			return KErrNone;	// ignore HWHUB internal RMTFS/Locator/TFTP traffic
+		if (srcPort >= 0x2a && srcPort <= 0x2d && size >= 7)
+			Kern::Printf("[hub-data] TX port=0x%x dst=%u:%u ty=%u txn=%u id=0x%x len=%u",
+				(unsigned)srcPort, (unsigned)dstNode, (unsigned)dstPort, (unsigned)aPkt[32],
+				(unsigned)(aPkt[33] | (aPkt[34] << 8)),
+				(unsigned)(aPkt[35] | (aPkt[36] << 8)),
+				(unsigned)size);
 		if (srcPort == 0x22 && size >= 7 && aPkt[32] == 0)
 			{
 			TUint16 txn = (TUint16)aPkt[33] | ((TUint16)aPkt[34] << 8);
