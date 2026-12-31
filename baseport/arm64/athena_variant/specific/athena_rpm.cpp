@@ -67,6 +67,7 @@ namespace
 	const TUint32 KRwcxType = 0x78637772;						// "rwcx" (pm660l_s3 level regulator resource)
 	const TUint32 KMiscClkType = 0x306b6c63;					// "clk0" (QCOM_SMD_RPM_MISC_CLK: xo/cxo id 0)
 	const TUint32 KAggrClkType = 0x72676761;					// "aggr" (QCOM_SMD_RPM_AGGR_CLK: aggre2_noc_clk id 2)
+	const TUint32 KIpaClkType = 0x00617069;						// "ipa\0" (QCOM_SMD_RPM_IPA_CLK id 0)
 	const TUint32 KKeyRateKhz = 0x007a484b;					// "KHz" (QCOM_RPM_SMD_KEY_RATE; branch vote normalizes to 1)
 	const TUint32 KRpmServiceReq = 0x00716572;					// "req\0"
 	const TUint32 KRpmMsgTypeErr = 0x00727265;					// "err\0"
@@ -521,6 +522,8 @@ namespace
 		// (DTB arm,smmu-anoc2 clks <0x26 0x59>, clk-smd-rpm.c DEFINE_CLK_SMD_RPM(aggr, id 2) + branch normalize).
 		if (aType == KAggrClkType && aResId == 2 && aSet <= 1)
 			return aCount == 1 && aKeys[0] == KKeyRateKhz && aVals[0] == 1;
+		if (aType == KIpaClkType && aResId == 0 && aSet <= 1)
+			return aCount == 1 && aKeys[0] == KKeyRateKhz && aVals[0] == 75000;
 		return EFalse;
 		}
 
@@ -1018,6 +1021,37 @@ TInt AthenaRpm_MssReleaseProxy()
 	XTRAP(r, RpmTrapHandler, r = MssReleaseProxyBody());
 	if (r != KErrNone)
 		Say("MssReleaseProxy result r=%d (contained)", r);
+	LeaveRpmVoteLock();
+	return r;
+	}
+
+static TInt IpaVoteBody()
+	{
+	const TUint32 rateKey[1] = { KKeyRateKhz };
+	const TUint32 aggrOn[1] = { 1 };
+	const TUint32 ipaRate[1] = { 75000 };						// 75 MHz (SVS)
+	TInt r = KErrNone;
+	if (!(WifiVoteMask & (1u << 6)))
+		{
+		r = SendKvpVote(0, KAggrClkType, 2, rateKey, aggrOn, 1, "ipa-aggr2");
+		if (r != KErrNone)
+			return r;
+		}
+	r = SendKvpVote(0, KIpaClkType, 0, rateKey, ipaRate, 1, "ipa-clk");
+	if (r != KErrNone)
+		return r;
+	Say("IPA v2.6L RPM clocks ACKed (aggr2=1, ipa=75MHz)");
+	return KErrNone;
+	}
+
+TInt AthenaRpm_IpaVote()
+	{
+	TInt r = EnterRpmVoteLock();
+	if (r != KErrNone)
+		return r;
+	XTRAP(r, RpmTrapHandler, r = IpaVoteBody());
+	if (r != KErrNone)
+		Say("IpaVote result r=%d (contained)", r);
 	LeaveRpmVoteLock();
 	return r;
 	}

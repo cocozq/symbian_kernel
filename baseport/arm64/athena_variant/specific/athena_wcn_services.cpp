@@ -29,7 +29,7 @@ namespace
 		{
 	KQrtrTypeData = 1,
 	KPortRmtfs = 0x10, KPortLocator = 0x11, KPortTftp = 0x12, KPortMemshare = 0x13,
-	KPortDiagCntl = 0x14, KPortDiagData = 0x15, KPortDiagDci = 0x16,
+	KPortDiagCntl = 0x14, KPortDiagData = 0x15, KPortDiagDci = 0x16, KPortIpa = 0x17,
 	KPortDms = 0x30, KPortUim = 0x31, KPortNas = 0x32, KPortPdc = 0x35, KPortWlfw = 0x26,
 	KPortWlfw2 = 0x37,					// second WLFW client (cnss-daemon role); moved off 0x27 so MODEMD WMS can own 0x27
 	KQmiRequest = 0, KQmiResponse = 2, KQmiIndication = 4
@@ -2363,6 +2363,154 @@ void HandleMemshare(const SQmi& aM, TUint32 aSrcNode, TUint32 aSrcPort, TUint32 
 	aSend(KQrtrTypeData, aDstPort, aSrcNode, aSrcPort, buf, r.Finish());
 	}
 
+// ------------------------------------------------------------------ Phase T4a: IPA v2.6L (14780000.qcom,ipa)
+// Clocks (RPM_IPA_CLK + AGGR2_NOC_SMMU_CLK), core init, SRAM canaries (ipa_ram_mmap.h), and QMI service 0x31 handshake.
+TInt AthenaRpm_IpaVote();
+namespace IpaV26
+	{
+	const TUint32 KIpaBase = 0x147c0000u, KIpaMapSize = 0x10000u;	// 0x14780000 + IPA_REG_BASE_OFST_v2_6L (0x40000)
+	const TUint32 KOffVersion = 0x34, KOffCompCfg = 0x38, KOffSwReset = 0x3c, KOffBamCnfg = 0x7c, KOffBcr = 0x5b0;
+	const TUint32 KOffSramFirst = 0x5000u;
+	const TUint32 KCanary = 0xdeadbeefu;
+	// ipa_ram_mmap.h IPA_MEM_v2_6L_* (smem_restricted_bytes = 0)
+	const TUint32 KV4Flt = 0x288u, KV6Flt = 0x2e8u, KV4Rt = 0x348u, KV6Rt = 0x388u;
+	const TUint32 KModemHdr = 0x3c8u, KModemHdrSz = 320u;
+	const TUint32 KCompDecomp = 0x510u, KCompDecompSz = 512u;
+	const TUint32 KModemMem = 0x714u, KModemMemSz = 6376u;
+	const TUint32 KEndOfst = 0x1ffcu;
+	const TUint32 KWanConsEp = 5u;
+
+	TBool gHwUp = EFalse;
+	TBool gModemUp = EFalse, gInitDriverAck = EFalse, gModemReadyInd = EFalse, gIndReg = EFalse, gCompleteSent = EFalse;
+	TUint32 gModemNode = 0, gModemPort = 0;
+	TUint16 gTxn = 0;
+	DPlatChunkHw* gChunk = NULL;
+
+	inline volatile TUint32& Reg(TUint8* aBase, TUint32 aOff) { return *(volatile TUint32*)(aBase + aOff); }
+
+	void InitHw()
+		{
+		TInt r = AthenaRpm_IpaVote();
+		Kern::Printf("[ipa26] AthenaRpm_IpaVote -> %d", r);
+		if (r != KErrNone)
+			return;
+		NKern::ThreadEnterCS();
+		r = DPlatChunkHw::New(gChunk, KIpaBase, KIpaMapSize, EMapAttrSupRw | EMapAttrFullyBlocking);
+		NKern::ThreadLeaveCS();
+		if (r != KErrNone || !gChunk)
+			{
+			Kern::Printf("[ipa26] DPlatChunkHw map 0x%x+%x failed r=%d", (unsigned)KIpaBase, (unsigned)KIpaMapSize, r);
+			return;
+			}
+		TUint8* base = (TUint8*)gChunk->LinearAddress();
+		Kern::Printf("[ipa26] mapped 0x%x+%x -> va=%08x, reading VERSION (read-only first)...",
+			(unsigned)KIpaBase, (unsigned)KIpaMapSize, (unsigned)base);
+		TUint32 verPre = Reg(base, KOffVersion);
+		Kern::Printf("[ipa26] VERSION(pre-reset)=0x%08x COMP_CFG=0x%08x BCR=0x%08x BAM_CNFG=0x%08x",
+			(unsigned)verPre, (unsigned)Reg(base, KOffCompCfg), (unsigned)Reg(base, KOffBcr), (unsigned)Reg(base, KOffBamCnfg));
+		if (!verPre)
+			{
+			Kern::Printf("[ipa26] IPA_VERSION read 0 before reset; skipping writes");
+			return;
+			}
+		// Skip SW_RESET if already live/clocked (avoid bus hang); only enable COMP_CFG + BCR + BAM_CNFG + SRAM canaries.
+		Reg(base, KOffCompCfg) = 0x11;			// enable IPA (bit0) + 2x fast clock (bit4)
+		__asm__ __volatile__("dmb sy" ::: "memory");
+		Reg(base, KOffBcr) = 0xffffffffu;
+		Reg(base, KOffBamCnfg) = 0xffffe004u;	// IPA_BAM_CNFG_BITS_VALv2_0
+		// _ipa_init_sram_v2_6L() canaries from ipa.c:2296..2309
+		const TUint32 canaries[] = {
+			KV4Flt - 4, KV4Flt, KV6Flt - 4, KV6Flt, KV4Rt - 4, KV4Rt, KV6Rt,
+			KModemHdr, KCompDecomp - 4, KCompDecomp, KModemMem, KEndOfst
+		};
+		for (TInt i = 0; i < (TInt)(sizeof(canaries) / sizeof(canaries[0])); ++i)
+			Reg(base, KOffSramFirst + canaries[i]) = KCanary;
+		__asm__ __volatile__("dmb sy" ::: "memory");
+		gHwUp = ETrue;
+		Kern::Printf("[ipa26] IPA v2.6L UP! ver=0x%08x bam_cnfg=0x%08x bcr=0x%08x (12 SRAM canaries written)",
+			(unsigned)verPre, (unsigned)Reg(base, KOffBamCnfg), (unsigned)Reg(base, KOffBcr));
+		}
+
+	void SendInitDriver(TWcnQrtrSendFn aSend)
+		{
+		if (!aSend || !gHwUp || !gModemUp)
+			return;
+		TUint8 hdr[8], v4rt[8], v6rt[8], mmem[8], zip[8];
+		Wr32(hdr, KModemHdr); Wr32(hdr + 4, KModemHdr + KModemHdrSz - 1);
+		Wr32(v4rt, KV4Rt); Wr32(v4rt + 4, 6);
+		Wr32(v6rt, KV6Rt); Wr32(v6rt + 4, 6);
+		Wr32(mmem, KModemMem); Wr32(mmem + 4, KModemMemSz);
+		Wr32(zip, KCompDecomp); Wr32(zip + 4, KCompDecomp + KCompDecompSz - 1);
+		TUint8 buf[160];
+		SQmiB b;
+		b.Init(KQmiRequest, ++gTxn, 0x21, buf, sizeof(buf));
+		b.U32(0x10, 3)							// platform_type = MSM_ANDROID
+		 .Tlv(0x11, hdr, 8)
+		 .Tlv(0x12, v4rt, 8)
+		 .Tlv(0x13, v6rt, 8)
+		 .U32(0x14, KV4Flt)
+		 .U32(0x15, KV6Flt)
+		 .Tlv(0x16, mmem, 8)
+		 .U32(0x17, KWanConsEp)
+		 .Tlv(0x1b, zip, 8);
+		Kern::Printf("[ipa26] TX INIT_DRIVER (0x21) -> %u:%u", (unsigned)gModemNode, (unsigned)gModemPort);
+		aSend(KQrtrTypeData, KPortIpa, gModemNode, gModemPort, buf, b.Finish());
+		}
+
+	void MaybeSendComplete(TWcnQrtrSendFn aSend)
+		{
+		if (!gCompleteSent && gInitDriverAck && gModemReadyInd && gIndReg && aSend && gModemUp)
+			{
+			gCompleteSent = ETrue;
+			TUint8 buf[32];
+			SQmiB b;
+			b.Init(KQmiRequest, ++gTxn, 0x22, buf, sizeof(buf));
+			Kern::Printf("[ipa26] *** TX INIT_COMPLETE (0x22) -> %u:%u ***", (unsigned)gModemNode, (unsigned)gModemPort);
+			aSend(KQrtrTypeData, KPortIpa, gModemNode, gModemPort, buf, b.Finish());
+			}
+		}
+
+	void HandleMsg(const SQmi& aM, TUint32 aSrcNode, TUint32 aSrcPort, TWcnQrtrSendFn aSend)
+		{
+		if (aM.iTy == KQmiResponse && aM.iId == 0x21)
+			{
+			TInt rn = 0;
+			const TUint8* r = QmiTlv(aM, 0x02, rn);
+			TUint16 res = (r && rn >= 4) ? Rd16(r) : 0xffff;
+			TUint16 err = (r && rn >= 4) ? Rd16(r + 2) : 0xffff;
+			Kern::Printf("[ipa26] RX INIT_DRIVER resp res=%u err=%u", res, err);
+			if (res == 0) { gInitDriverAck = ETrue; MaybeSendComplete(aSend); }
+			}
+		else if (aM.iTy == KQmiResponse && aM.iId == 0x22)
+			{
+			TInt rn = 0;
+			const TUint8* r = QmiTlv(aM, 0x02, rn);
+			Kern::Printf("[ipa26] *** RX INIT_COMPLETE resp res=%u err=%u ***",
+				(r && rn >= 4) ? Rd16(r) : 0xffff, (r && rn >= 4) ? Rd16(r + 2) : 0xffff);
+			}
+		else if (aM.iTy == KQmiRequest)
+			{
+			if (aM.iId == 0x35 || aM.iId == 0x20)
+				{
+				TUint8 buf[32], ok4[4] = { 0, 0, 0, 0 };
+				SQmiB b;
+				b.Init(KQmiResponse, aM.iTxn, aM.iId, buf, sizeof(buf));
+				b.Tlv(0x02, ok4, 4);
+				aSend(KQrtrTypeData, KPortIpa, aSrcNode, aSrcPort, buf, b.Finish());
+				if (aM.iId == 0x35) { gModemReadyInd = ETrue; Kern::Printf("[ipa26] RX DRIVER_INIT_COMPLETE (0x35) -> OK"); }
+				if (aM.iId == 0x20) { gIndReg = ETrue; Kern::Printf("[ipa26] RX INDICATION_REGISTER (0x20) -> OK"); }
+				MaybeSendComplete(aSend);
+				}
+			else
+				{
+				Kern::Printf("[ipa26] RX modem IPA req id=0x%x txn=%u (ignored per Linux)", (unsigned)aM.iId, (unsigned)aM.iTxn);
+				}
+			}
+		}
+	}
+
+void AthenaIpa_HwInit() { IpaV26::InitHw(); }
+
 // ------------------------------------------------------------------ Phase T1: Read-only Telephony QMI probe (DMS/UIM/NAS/PDC)
 // Reuses reference/neohw crates/modem QMI service IDs/ports and KEY2 VoLTE PDC doc (service 0x24 GET_SELECTED).
 // Strictly read-only: no NV/EFS writes, no PDC SET_SELECTED/ACTIVATE yet.
@@ -2697,6 +2845,13 @@ void WcnServices_OnData(TWcnQrtrSendFn aSend, TWcnQrtrTryFn aTry, TUint32 aSrcNo
 				}
 			}
 			break;
+		case KPortIpa:
+			{
+			SQmi m;
+			if (QmiParse(aData, aSize, m))
+				IpaV26::HandleMsg(m, aSrcNode, aSrcPort, aSend);
+			}
+			break;
 		case KPortDms:
 		case KPortUim:
 		case KPortNas:
@@ -2739,6 +2894,24 @@ void WcnServices_OnServer(TWcnQrtrSendFn aSend, TBool aAdded, TUint32 aService, 
 	(void)aIw;
 	if (!aSend)
 		return;
+	// Track Phase T4a IPA service (49 = 0x31)
+	if (aService == 49)
+		{
+		if (!aAdded)
+			{
+			IpaV26::gModemUp = EFalse;
+			IpaV26::gInitDriverAck = IpaV26::gModemReadyInd = IpaV26::gIndReg = IpaV26::gCompleteSent = EFalse;
+			}
+		else if (!IpaV26::gModemUp || IpaV26::gModemNode != aNode || IpaV26::gModemPort != aPort)
+			{
+			IpaV26::gModemUp = ETrue;
+			IpaV26::gModemNode = aNode;
+			IpaV26::gModemPort = aPort;
+			Kern::Printf("[ipa26] modem IPA service 0x31 online at %u:%u", aNode, aPort);
+			IpaV26::SendInitDriver(aSend);
+			}
+		return;
+		}
 	// Track Phase T1 read-only telephony services (DMS=2, NAS=3, UIM=11, PDC=36)
 	if (aService == 2 || aService == 3 || aService == 11 || aService == 36)
 		{

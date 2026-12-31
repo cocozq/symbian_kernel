@@ -19,6 +19,7 @@
 
 TInt AthenaMss_BootModem();
 void AthenaMss_ReserveMdt();
+void AthenaIpa_HwInit();
 TInt AthenaRpm_MssReleaseProxy();
 TBool AthenaSd_IsReady();
 TInt AthenaSd_Set25MHz();
@@ -122,7 +123,8 @@ namespace
 	struct SService { TUint32 iService, iVersion, iInstance, iPort; };
 	// RMTFS (14, v1, i0, port 0x10), Locator (64, v1, i1, port 0x11), TFTP (4096, v1, i0, port 0x12),
 	// MEMSHARE/DHMS (52/0x34, v1, i1, port 0x13) on linux,cma 0xf7400000,
-	// DIAG (4097/0x1001, raw instance 0/2/4 in LOW byte per diagfwd_socket.c: MODEM_CNTL=0, MODEM_DATA=2, MODEM_DCI=4)
+	// DIAG (4097/0x1001, raw instance 0/2/4 in LOW byte per diagfwd_socket.c: MODEM_CNTL=0, MODEM_DATA=2, MODEM_DCI=4),
+	// IPA (49/0x31, v1, i1, port 0x17) for IPA v2.6L QMI handshake (T4a).
 	const SService KServices[] =
 		{
 		{ 14,   1, 0, 0x10 },
@@ -132,6 +134,7 @@ namespace
 		{ 4097, 0, 0, 0x14 },
 		{ 4097, 2, 0, 0x15 },
 		{ 4097, 4, 0, 0x16 },
+		{ 49,   1, 1, 0x17 },
 		};
 	const TInt KNumServices = sizeof(KServices) / sizeof(KServices[0]);
 
@@ -646,7 +649,8 @@ namespace
 			}
 		}
 
-		Kern::Printf("[wcn] MSS boot complete -> starting modem GLINK (SMEM host %d, kick bit 15)", KSmemHostModem);
+		Kern::Printf("[wcn] MSS boot complete -> starting IPA v2.6L + modem GLINK (SMEM host %d, kick bit 15)", KSmemHostModem);
+		AthenaIpa_HwInit();
 		r = Glink_Start(KSmemHostModem);
 		Kern::Printf("[wcn] Glink_Start result=%d", r);
 		if (r != KErrNone)
