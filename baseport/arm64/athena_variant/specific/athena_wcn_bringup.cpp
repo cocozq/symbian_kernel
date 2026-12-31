@@ -567,13 +567,41 @@ namespace
 		}
 
 	// ---- Phase T3: KEY2 ADSP (15700000.qcom,lpass, PAS 1, 0x92a00000+0x1e00000) ----
+	const TInt KAdspSlots = 16, KAdspMaxBytes = 4096;
+	struct SAdspRing
+		{
+		TUint8 iBuf[KAdspSlots][KAdspMaxBytes];
+		TUint16 iSize[KAdspSlots];
+		volatile TInt iHead, iTail;
+		TUint32 iDrop;
+		};
+	SAdspRing gAdspRings[2];				// [0]=ring 1 (IPCRTR), [1]=ring 2 (apr_audio_svc)
+	NFastMutex gAdspLock;
+	volatile TInt gAdspChanQrtr = 0, gAdspChanApr = 0;
+	volatile TBool gAdspUp = EFalse;
+	volatile TUint32 gAdspSlaveBits = 0;
+
 	void AdspRxDummy(TAny* aTag, const TUint8* aData, TInt aLen)
 		{
 		static TUint32 sCnt[2];
 		TInt idx = (TInt)(TLinAddr)aTag;
-		if (idx >= 0 && idx < 2 && ++sCnt[idx] <= 8)
+		if (idx < 0 || idx > 1 || !aData || aLen <= 0 || aLen > KAdspMaxBytes)
+			return;
+		if (++sCnt[idx] <= 8)
 			Kern::Printf("[adsp-rx] ch=%s #%u len=%d", idx ? "apr" : "ipcrtr", (unsigned)sCnt[idx], aLen);
-		(void)aData;
+		NKern::FMWait(&gAdspLock);
+		SAdspRing& ring = gAdspRings[idx];
+		TInt next = (ring.iHead + 1) % KAdspSlots;
+		if (next == ring.iTail)
+			++ring.iDrop;
+		else
+			{
+			memcpy(ring.iBuf[ring.iHead], aData, aLen);
+			ring.iSize[ring.iHead] = (TUint16)aLen;
+			Dmb();
+			ring.iHead = next;
+			}
+		NKern::FMSignal(&gAdspLock);
 		}
 
 	TInt AthenaAdsp_Boot()
@@ -728,9 +756,13 @@ namespace
 		if (!(sk & KMssReady))
 			return (sk & KMssFatal) ? KErrDied : KErrTimedOut;
 
+		gAdspSlaveBits = sk;
 		r = Glink_Start(KSmemHostAdsp);
 		TInt chQrtr = (r == KErrNone) ? Glink_Open(KSmemHostAdsp, "IPCRTR", AdspRxDummy, (TAny*)0) : r;
 		TInt chApr  = (r == KErrNone) ? Glink_Open(KSmemHostAdsp, "apr_audio_svc", AdspRxDummy, (TAny*)1) : r;
+		if (chQrtr > 0) gAdspChanQrtr = chQrtr;
+		if (chApr > 0) gAdspChanApr = chApr;
+		if (chQrtr > 0 || chApr > 0) gAdspUp = ETrue;
 		Kern::Printf("[adsp] *** ADSP UP! glink=%d IPCRTR=%d apr_audio_svc=%d ***", r, chQrtr, chApr);
 		return KErrNone;
 		}
@@ -1050,6 +1082,13 @@ namespace
 				TUint32 skNow = 0;
 				if (Smp2p_In(KSmemHostModem, "slave-kernel", skNow) == KErrNone)
 					gHubSlaveBits = skNow;
+				if (gAdspUp)
+					{
+					Smp2p_Poll(KSmemHostAdsp);
+					TUint32 ask = 0;
+					if (Smp2p_In(KSmemHostAdsp, "slave-kernel", ask) == KErrNone)
+						gAdspSlaveBits = ask;
+					}
 				SmemCrashPoll();
 				}
 
@@ -1229,5 +1268,49 @@ TInt WcnQrtr_RelayRecv(TUint8* aBuf, TInt aMaxLen)
 	memcpy(aBuf, gHubRxRing[gHubRxTail], len);
 	gHubRxTail = (gHubRxTail + 1) % KHubRxSlots;
 	NKern::FMSignal(&gHubLock);
+	return len;
+	}
+
+// ---- T3b ADSP relay exports (called from athena_telhal.cpp for HWHUB / AUDIOD) ----
+void WcnAdsp_GetState(TUint32 aOut[4])
+	{
+	TUint32 mask = (gAdspChanQrtr > 0 ? 1u : 0u) | (gAdspChanApr > 0 ? 2u : 0u);
+	aOut[0] = gAdspUp ? 3u : 0u;
+	aOut[1] = 0u;
+	aOut[2] = gAdspSlaveBits;
+	aOut[3] = mask;
+	}
+
+TInt WcnAdsp_ChanSend(TInt aChan, const TUint8* aData, TInt aLen)
+	{
+	if (!aData || aLen <= 0 || aLen > KAdspMaxBytes)
+		return KErrArgument;
+	TInt ch = (aChan == 1) ? gAdspChanQrtr : (aChan == 2) ? gAdspChanApr : 0;
+	if (ch <= 0)
+		return KErrNotReady;
+	return Glink_Send(ch, aData, aLen);
+	}
+
+TInt WcnAdsp_ChanRecv(TInt aChan, TUint8* aBuf, TInt aMaxLen)
+	{
+	TInt idx = aChan - 1;
+	if (idx < 0 || idx > 1 || !aBuf || aMaxLen <= 0)
+		return KErrArgument;
+	NKern::FMWait(&gAdspLock);
+	SAdspRing& ring = gAdspRings[idx];
+	if (ring.iTail == ring.iHead)
+		{
+		NKern::FMSignal(&gAdspLock);
+		return KErrNotReady;
+		}
+	TInt len = ring.iSize[ring.iTail];
+	if (len > aMaxLen)
+		{
+		NKern::FMSignal(&gAdspLock);
+		return KErrOverflow;
+		}
+	memcpy(aBuf, ring.iBuf[ring.iTail], len);
+	ring.iTail = (ring.iTail + 1) % KAdspSlots;
+	NKern::FMSignal(&gAdspLock);
 	return len;
 	}

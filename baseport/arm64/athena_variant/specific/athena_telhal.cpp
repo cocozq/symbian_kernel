@@ -29,6 +29,9 @@ void WcnQrtr_GetState(TUint32 aOut[4]);						// athena_wcn_bringup.cpp: T2 HWHUB
 TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen);
 TInt WcnQrtr_RelayRecv(TUint8* aBuf, TInt aMaxLen);
 void WcnServices_GetRmtfsInfo(TUint32& aPhys, TUint32& aSize);
+void WcnAdsp_GetState(TUint32 aOut[4]);						// athena_wcn_bringup.cpp: T3b ADSP relay
+TInt WcnAdsp_ChanSend(TInt aChan, const TUint8* aData, TInt aLen);
+TInt WcnAdsp_ChanRecv(TInt aChan, TUint8* aBuf, TInt aMaxLen);
 
 namespace
 	{
@@ -222,8 +225,53 @@ TInt A64Tel_Hal(TInt aFunction, TAny* a1, TAny* a2)
 			}
 		return KErrNone;
 		}
-	case 0x4e17:					// ChanRecv (no ADSP yet: return KErrNotReady so HWHUB stays quiet)
-		return KErrNotReady;
+	case 0x4e14:					// AdspLoad (kernel owns ADSP PAS 1 boot)
+		return KErrNone;
+	case 0x4e15:					// AdspState
+		{
+		TUint32 s[4];
+		WcnAdsp_GetState(s);
+		kumemput32(a1, s, sizeof(s));
+		return KErrNone;
+		}
+	case 0x4e16:					// ChanSend (1 = ADSP IPCRTR, 2 = apr_audio_svc)
+		{
+		SIo io;
+		kumemget32(&io, a1, sizeof(io));
+		if (!io.iBuf || io.iLen == 0 || io.iLen > 4096)
+			return KErrArgument;
+		NKern::ThreadEnterCS();
+		TUint8* k = (TUint8*)Kern::Alloc(io.iLen);
+		NKern::ThreadLeaveCS();
+		if (!k)
+			return KErrNoMemory;
+		kumemget(k, (const TAny*)io.iBuf, io.iLen);
+		TInt r = WcnAdsp_ChanSend((TInt)io.iA, k, (TInt)io.iLen);
+		NKern::ThreadEnterCS();
+		Kern::Free(k);
+		NKern::ThreadLeaveCS();
+		return r;
+		}
+	case 0x4e17:					// ChanRecv (1 = ADSP IPCRTR, 2 = apr_audio_svc)
+		{
+		SIo io;
+		kumemget32(&io, a1, sizeof(io));
+		if (!io.iBuf || io.iLen == 0)
+			return KErrArgument;
+		TUint32 cap = io.iLen > 4096 ? 4096 : io.iLen;
+		NKern::ThreadEnterCS();
+		TUint8* k = (TUint8*)Kern::Alloc(cap);
+		NKern::ThreadLeaveCS();
+		if (!k)
+			return KErrNoMemory;
+		TInt n = WcnAdsp_ChanRecv((TInt)io.iA, k, (TInt)cap);
+		if (n > 0)
+			kumemput((TAny*)io.iBuf, k, n);
+		NKern::ThreadEnterCS();
+		Kern::Free(k);
+		NKern::ThreadLeaveCS();
+		return n;
+		}
 	case 0x4e24:					// RprocStop
 		return KErrNotSupported;
 	case 0x4e25:					// RprocState (idle)
