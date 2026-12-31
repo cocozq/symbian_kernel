@@ -45,6 +45,7 @@ struct SEdge
 static NFastMutex StateLock;
 static SEdge Edges[] = {
 	{ KSmemHostModem, 435, 428, 14, { "master-kernel", "ipa" }, NULL, EFalse, EFalse, EFalse, 0, { 0 }, 0 },
+	{ KSmemHostAdsp,  443, 429, 10, { "master-kernel", "ssr" }, NULL, EFalse, EFalse, EFalse, 0, { 0 }, 0 },
 	};
 
 static SEdge* Edge(TInt aRemote)

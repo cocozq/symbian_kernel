@@ -81,7 +81,7 @@ struct SEdge
 static NFastMutex LifeInit;
 static DMutex* LifeLock; // serializes reset with polling, callbacks and public channel operations
 static TUint32 Generations[2];
-static SEdge Edges[] = { { KSmemHostModem, 15 } };
+static SEdge Edges[] = { { KSmemHostModem, 15 }, { KSmemHostAdsp, 9 } };
 const TInt KEdges = sizeof(Edges) / sizeof(Edges[0]);
 static SEdge* EdgeOf(TInt aRemote)
 	{

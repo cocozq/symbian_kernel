@@ -14,6 +14,7 @@
 #include "board.h"
 #include "../../sdm670_assp/qcom_smem.h"
 #include "../../sdm670_assp/qcom_smp2p.h"
+#include "../../sdm670_assp/qcom_scm.h"
 #include "athena_glink.h"
 #include "athena_wcn_services.h"
 
@@ -565,6 +566,175 @@ namespace
 			}
 		}
 
+	// ---- Phase T3: KEY2 ADSP (15700000.qcom,lpass, PAS 1, 0x92a00000+0x1e00000) ----
+	void AdspRxDummy(TAny* aTag, const TUint8* aData, TInt aLen)
+		{
+		static TUint32 sCnt[2];
+		TInt idx = (TInt)(TLinAddr)aTag;
+		if (idx >= 0 && idx < 2 && ++sCnt[idx] <= 8)
+			Kern::Printf("[adsp-rx] ch=%s #%u len=%d", idx ? "apr" : "ipcrtr", (unsigned)sCnt[idx], aLen);
+		(void)aData;
+		}
+
+	TInt AthenaAdsp_Boot()
+		{
+		const TUint32 KAdspPas = 1, KAdspPhys = 0x92a00000u, KAdspSize = 0x01e00000u;
+		const TUint32 ESvcPil = 2, EInitImage = 1, EMemSetup = 2, EAuthReset = 5;
+		TUint64 mdtSz = 0;
+		TInt mdtIdx = WcnFw_Find("adsp.mdt", mdtSz);
+		if (mdtIdx < 0 || mdtSz < 0x34 || mdtSz > 0x10000)
+			{
+			Kern::Printf("[adsp] adsp.mdt find err=%d sz=%u", mdtIdx, (unsigned)mdtSz);
+			return KErrNotFound;
+			}
+		TInt r = Smp2p_Start(KSmemHostAdsp);
+		Kern::Printf("[adsp] Smp2p_Start(adsp) -> %d (in=443 out=429 bit=10)", r);
+
+		NKern::ThreadEnterCS();
+		TUint8* mdt = (TUint8*)Kern::Alloc((TUint32)mdtSz);
+		NKern::ThreadLeaveCS();
+		if (!mdt)
+			return KErrNoMemory;
+		r = WcnFw_ReadAt((TUint32)mdtIdx, 0, (TUint32)mdtSz, mdt);
+		if (r != KErrNone)
+			{
+			NKern::ThreadEnterCS(); Kern::Free(mdt); NKern::ThreadLeaveCS();
+			return r;
+			}
+		struct SPhdr { TUint32 iType, iOff, iVaddr, iPaddr, iFilesz, iMemsz, iFlags, iAlign; };
+		TUint32 phoff = ReadLe32(mdt + 28), phnum = (TUint32)mdt[44] | ((TUint32)mdt[45] << 8);
+		if (phoff + phnum * sizeof(SPhdr) > mdtSz || phnum > 32)
+			{
+			NKern::ThreadEnterCS(); Kern::Free(mdt); NKern::ThreadLeaveCS();
+			return KErrCorrupt;
+			}
+		SPhdr ph[32];
+		memcpy(ph, mdt + phoff, phnum * sizeof(SPhdr));
+
+		// init_image (TZ needs 4K-aligned physically contiguous metadata buffer)
+		TPhysAddr mdtPhys = 0;
+		DPlatChunkHw* mdtCh = NULL;
+		TUint32 mdtAlloc = ((TUint32)mdtSz + 0xfffu) & ~0xfffu;
+		NKern::ThreadEnterCS();
+		r = Epoc::AllocPhysicalRam(mdtAlloc, mdtPhys);
+		if (r == KErrNone && mdtPhys)
+			r = DPlatChunkHw::New(mdtCh, mdtPhys, mdtAlloc, EMapAttrSupRw | EMapAttrBufferedNC);
+		NKern::ThreadLeaveCS();
+		if (r == KErrNone && mdtCh)
+			{
+			memcpy((TUint8*)mdtCh->LinearAddress(), mdt, (TUint32)mdtSz);
+			for (TUint32 off = 0; off < mdtAlloc; off += 64)
+				__asm__ __volatile__("dc civac, %0" :: "r"((TUint8*)mdtCh->LinearAddress() + off) : "memory");
+			__asm__ __volatile__("dsb sy" ::: "memory");
+			TUint64 a1[2] = { KAdspPas, (TUint64)mdtPhys }, res[3] = { 0, 0, 0 };
+			r = Scm_Call(ESvcPil, EInitImage, 2u | (2u << 6), a1, 2, res);
+			Kern::Printf("[adsp] PAS init_image phys=%08x len=%u r=%d res0=%d tz=%d",
+				(unsigned)mdtPhys, (unsigned)mdtSz, r, (TInt)res[0], (TInt)Scm_LastError);
+			if (r == KErrNone && res[0]) r = KErrGeneral;
+			}
+		NKern::ThreadEnterCS();
+		if (mdtCh) mdtCh->Close(NULL);
+		if (mdtPhys) Epoc::FreePhysicalRam(mdtPhys, mdtAlloc);
+		Kern::Free(mdt);
+		NKern::ThreadLeaveCS();
+		if (r != KErrNone)
+			return r;
+
+		// Compute reloc base = min loadable paddr, end = max (paddr + memsz) rounded up to 4K
+		TUint32 base = 0xffffffffu, endAddr = 0;
+		for (TUint32 i = 0; i < phnum; ++i)
+			if (ph[i].iType == 1 && (ph[i].iFlags & (7u << 24)) != (2u << 24) && ph[i].iMemsz)
+				{
+				if (ph[i].iPaddr < base) base = ph[i].iPaddr;
+				TUint32 e = (ph[i].iPaddr + ph[i].iMemsz + 0xfffu) & ~0xfffu;
+				if (e > endAddr) endAddr = e;
+				}
+		TUint32 setupSize = (base < endAddr && endAddr - base <= KAdspSize) ? (endAddr - base) : KAdspSize;
+
+		// mem_setup
+		{
+		TUint64 a2[3] = { KAdspPas, KAdspPhys, setupSize }, res[3] = { 0, 0, 0 };
+		r = Scm_Call(ESvcPil, EMemSetup, 3u, a2, 3, res);
+		Kern::Printf("[adsp] PAS mem_setup %08x+%x r=%d res0=%d tz=%d",
+			(unsigned)KAdspPhys, (unsigned)setupSize, r, (TInt)res[0], (TInt)Scm_LastError);
+		if (r != KErrNone || res[0]) return r != KErrNone ? r : KErrGeneral;
+		}
+
+		DPlatChunkHw* imgCh = NULL;
+		NKern::ThreadEnterCS();
+		r = DPlatChunkHw::New(imgCh, KAdspPhys, KAdspSize, EMapAttrSupRw | EMapAttrBufferedNC);
+		NKern::ThreadLeaveCS();
+		if (r != KErrNone || !imgCh)
+			return r != KErrNone ? r : KErrNoMemory;
+		TUint8* dstBase = (TUint8*)imgCh->LinearAddress();
+		memclr(dstBase, KAdspSize);
+		TInt loaded = 0;
+		for (TUint32 i = 0; i < phnum; ++i)
+			{
+			if (ph[i].iType != 1 || (ph[i].iFlags & (7u << 24)) == (2u << 24) || !ph[i].iMemsz)
+				continue;
+			TUint32 off = ph[i].iPaddr - base;
+			if (off > KAdspSize || ph[i].iMemsz > KAdspSize - off)
+				{ r = KErrOverflow; break; }
+			if (ph[i].iFilesz)
+				{
+				char nm[16];
+				nm[0]='a'; nm[1]='d'; nm[2]='s'; nm[3]='p'; nm[4]='.'; nm[5]='b';
+				nm[6] = (char)('0' + (i / 10)); nm[7] = (char)('0' + (i % 10)); nm[8] = 0;
+				TUint64 fsz = 0;
+				TInt fidx = WcnFw_Find(nm, fsz);
+				if (fidx < 0 || fsz < ph[i].iFilesz)
+					{ Kern::Printf("[adsp] missing/short %s fidx=%d", nm, fidx); r = KErrNotFound; break; }
+				TUint32 pos = 0;
+				while (pos < ph[i].iFilesz)
+					{
+					TUint32 chunk = Min(0x10000u, ph[i].iFilesz - pos);
+					r = WcnFw_ReadAt((TUint32)fidx, pos, chunk, dstBase + off + pos);
+					if (r != KErrNone) break;
+					pos += chunk;
+					}
+				if (r != KErrNone) break;
+				}
+			++loaded;
+			}
+		Dmb();
+		NKern::ThreadEnterCS();
+		imgCh->Close(NULL);
+		NKern::ThreadLeaveCS();
+		if (r != KErrNone)
+			{ Kern::Printf("[adsp] segment load failed r=%d (loaded=%d)", r, loaded); return r; }
+		Kern::Printf("[adsp] loaded %d ADSP segments into %08x+%x", loaded, (unsigned)KAdspPhys, (unsigned)KAdspSize);
+
+		// auth_and_reset
+		{
+		TUint64 a3[1] = { KAdspPas }, res[3] = { 0, 0, 0 };
+		r = Scm_Call(ESvcPil, EAuthReset, 1u, a3, 1, res);
+		Kern::Printf("[adsp] PAS auth_and_reset r=%d res0=%d tz=%d", r, (TInt)res[0], (TInt)Scm_LastError);
+		if (r != KErrNone || res[0]) return r != KErrNone ? r : KErrGeneral;
+		}
+
+		// Wait up to 5s for ADSP SMP2P slave-kernel ready
+		TUint32 sk = 0;
+		TInt waited = 0;
+		for (; waited < 5000; ++waited)
+			{
+			Smp2p_Poll(KSmemHostAdsp);
+			if (Smp2p_In(KSmemHostAdsp, "slave-kernel", sk) == KErrNone && (sk & (KMssReady | KMssFatal)))
+				break;
+			NKern::Sleep(NKern::TimerTicks(1));
+			}
+		Kern::Printf("[adsp] SMP2P after %d ms: slave-kernel=0x%x (ready=%u fatal=%u handover=%u)",
+			waited, sk, (sk & KMssReady) ? 1 : 0, (sk & KMssFatal) ? 1 : 0, (sk & KMssHandover) ? 1 : 0);
+		if (!(sk & KMssReady))
+			return (sk & KMssFatal) ? KErrDied : KErrTimedOut;
+
+		r = Glink_Start(KSmemHostAdsp);
+		TInt chQrtr = (r == KErrNone) ? Glink_Open(KSmemHostAdsp, "IPCRTR", AdspRxDummy, (TAny*)0) : r;
+		TInt chApr  = (r == KErrNone) ? Glink_Open(KSmemHostAdsp, "apr_audio_svc", AdspRxDummy, (TAny*)1) : r;
+		Kern::Printf("[adsp] *** ADSP UP! glink=%d IPCRTR=%d apr_audio_svc=%d ***", r, chQrtr, chApr);
+		return KErrNone;
+		}
+
 	TInt SmokeBody()
 		{
 		Kern::Printf("[wcn] R18 bring-up: SD 25MHz + /fw fixtures -> MSS PIL self-auth -> GLINK IPCRTR -> QRTR");
@@ -691,6 +861,10 @@ namespace
 		QrtrFlushTx();
 
 		Kern::Printf("[wcn] QRTR router active on IPCRTR (chan=%d, node=%d); watching for modem services...", gQrtrChan, KQrtrNode);
+
+		// T3: bring up KEY2 ADSP (PAS 1, lpass SMP2P/GLINK) once MSS+IPCRTR are already running.
+		TInt adspR = AthenaAdsp_Boot();
+		Kern::Printf("[wcn] AthenaAdsp_Boot -> %d", adspR);
 
 		TUint32 helloNodes[8];
 		TInt nHelloNodes = 0;	// neohw Router::new hello_seen is empty: answering modem's HELLO once is required

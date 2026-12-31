@@ -11,7 +11,7 @@ TInt AthenaSd_ReadSectors(TUint32 aLba, TUint32 aCount, TUint8* aBuf);
 
 namespace
 	{
-	enum { KSectorBytes = 512, KMaxFiles = 64, KNameBytes = 65, KMaxReadSectors = 32 };
+	enum { KSectorBytes = 512, KMaxFiles = 128, KNameBytes = 65, KMaxReadSectors = 32 };
 	enum { KDirEnd = 1 };
 
 	struct TFileRec
