@@ -18,6 +18,7 @@
 #include "athena_wcn_services.h"
 
 TInt AthenaMss_BootModem();
+void AthenaMss_ReserveMdt();
 TInt AthenaRpm_MssReleaseProxy();
 TBool AthenaSd_IsReady();
 TInt AthenaSd_Set25MHz();
@@ -147,9 +148,93 @@ namespace
 
 	TUint8 gTxRing[KTxSlots][KTxMaxBytes];
 	TUint16 gTxSize[KTxSlots];
-	TUint32 gTxHead = 0, gTxTail = 0;					// supervisor thread only
+	TUint32 gTxHead = 0, gTxTail = 0;					// guarded by gQrtrLock (shared with HWHUB relay)
 	TUint32 gTxOkCount = 0, gTxDropCount = 0;
 	NFastMutex gQrtrLock;
+
+	// ---- T2 HWHUB.EXE / MODEMD.EXE QRTR relay ----
+	// HWHUB owns ports 0x20..0x25 (DMS/UIM/NAS/VOICE/SSCTL) and 0x27..0x2f (WMS/SLIM/WDS/WDA/DPM).
+	// Kernel retains 0x10..0x16 (RMTFS/Locator/TFTP/memshare/DIAG), 0x26 (WLFW), 0x30..0x3f (T1g/WLFW2), 0x100+.
+	const TInt KHubRxSlots = 32;
+	const TInt KMaxCachedSrvs = 48;
+	TUint8 gHubRxRing[KHubRxSlots][KRxMaxBytes];
+	TUint16 gHubRxSize[KHubRxSlots];
+	volatile TInt gHubRxHead = 0, gHubRxTail = 0;
+	TUint32 gHubRxDrop = 0;
+	NFastMutex gHubLock;
+	struct SCachedSrv { TBool iValid; TUint32 iService, iIw, iNode, iPort; };
+	SCachedSrv gCachedSrvs[KMaxCachedSrvs];
+	volatile TUint32 gHubSlaveBits = 0;
+
+	inline TBool IsHubClientPort(TUint32 aPort)
+		{
+		// T2: DMS(0x20), UIM(0x21), NAS(0x22), VOICE(0x23), SSCTL(0x25), WMS(0x27).
+		// Leave WLFW(0x26) to the kernel, and block WDS/WDA/DPM(0x2a..0x2d) until T4 (IPA v2.6L)
+		// to prevent ipa_util.c:1089 IPA Assert crashes.
+		return (aPort >= 0x20 && aPort <= 0x25) || aPort == 0x27;
+		}
+
+	void HubPushPkt(const TUint8* aPkt, TInt aLen)
+		{
+		if (!aPkt || aLen < 32 || aLen > KRxMaxBytes)
+			return;
+		NKern::FMWait(&gHubLock);
+		TInt next = (gHubRxHead + 1) % KHubRxSlots;
+		if (next == gHubRxTail)
+			{
+			++gHubRxDrop;
+			NKern::FMSignal(&gHubLock);
+			return;
+			}
+		memcpy(gHubRxRing[gHubRxHead], aPkt, aLen);
+		gHubRxSize[gHubRxHead] = (TUint16)aLen;
+		Dmb();
+		gHubRxHead = next;
+		NKern::FMSignal(&gHubLock);
+		}
+
+	void HubPushCtrl(TUint32 aTy, TUint32 aSrcNode, TUint32 aSrcPort, TUint32 aDstNode, TUint32 aDstPort,
+		TUint32 w0, TUint32 w1, TUint32 w2, TUint32 w3)
+		{
+		TUint8 pkt[52];
+		TUint32 hdr[8] = { 1, aTy, aSrcNode, aSrcPort, 0, 20, aDstNode, aDstPort };
+		TUint32 body[5] = { aTy, w0, w1, w2, w3 };
+		for (TInt i = 0; i < 8; ++i) WriteLe32(pkt + i * 4, hdr[i]);
+		for (TInt i = 0; i < 5; ++i) WriteLe32(pkt + 32 + i * 4, body[i]);
+		HubPushPkt(pkt, sizeof(pkt));
+		}
+
+	void HubCacheSrv(TBool aAdded, TUint32 aService, TUint32 aIw, TUint32 aNode, TUint32 aPort)
+		{
+		NKern::FMWait(&gHubLock);
+		for (TInt i = 0; i < KMaxCachedSrvs; ++i)
+			{
+			if (gCachedSrvs[i].iValid && gCachedSrvs[i].iService == aService &&
+				gCachedSrvs[i].iNode == aNode && gCachedSrvs[i].iPort == aPort)
+				{
+				if (!aAdded) gCachedSrvs[i].iValid = EFalse;
+				else gCachedSrvs[i].iIw = aIw;
+				NKern::FMSignal(&gHubLock);
+				return;
+				}
+			}
+		if (aAdded)
+			{
+			for (TInt i = 0; i < KMaxCachedSrvs; ++i)
+				{
+				if (!gCachedSrvs[i].iValid)
+					{
+					gCachedSrvs[i].iValid = ETrue;
+					gCachedSrvs[i].iService = aService;
+					gCachedSrvs[i].iIw = aIw;
+					gCachedSrvs[i].iNode = aNode;
+					gCachedSrvs[i].iPort = aPort;
+					break;
+					}
+				}
+			}
+		NKern::FMSignal(&gHubLock);
+		}
 
 	volatile TInt gQrtrChan = 0;						// channel id (edge<<8 | lcid) once Glink_Open returns > 0
 
@@ -308,7 +393,7 @@ namespace
 			}
 		}
 
-	// General reliable QRTR v1 enqueue (TWcnQrtrSendFn). Supervisor thread only (all callers are on SmokeBody).
+	// General reliable QRTR v1 enqueue (TWcnQrtrSendFn). Thread-safe via gQrtrLock (shared with HWHUB relay).
 	// Writes straight into the ring slot (no large stack frame); padded to 4-byte multiples like neohw wire::encode.
 	void QrtrSendRaw(TUint32 aTy, TUint32 aSrcPort, TUint32 aDstNode, TUint32 aDstPort,
 		const TUint8* aData, TInt aSize)
@@ -322,15 +407,16 @@ namespace
 			Kern::Printf("[qrtr] oversized TX packet dropped: size=%d total=%d", aSize, total);
 			return;
 			}
+		NKern::FMWait(&gQrtrLock);
 		TInt next = (gTxHead + 1) % KTxSlots;
 		if (next == gTxTail)
 			{
 			++gTxDropCount;
+			NKern::FMSignal(&gQrtrLock);
 			Kern::Printf("[qrtr] TX queue full: type %u dropped", (unsigned)aTy);
 			return;
 			}
 		TUint8* pkt = gTxRing[gTxHead];
-		// R19i: confirm_rx = 0 (neohw hub fixed 0; Linux qrtr.c only sets it at QRTR_TX_FLOW_LOW). R19r4 override reverted.
 		TUint32 confirm = 0;
 		TUint32 words[8] = { 1, aTy, KQrtrNode, aSrcPort, confirm, (TUint32)aSize, aDstNode, aDstPort };
 		for (TInt i = 0; i < 8; ++i)
@@ -340,13 +426,17 @@ namespace
 		for (TInt pad = 32 + aSize; pad < total; ++pad)
 			pkt[pad] = 0;
 		gTxSize[gTxHead] = (TUint16)total;
-		Kern::Printf("[qrtr] t=%ums TXQ ty=%u src=%u:%u dst=%u:%u size=%u wire=%d",
-			(unsigned)QrtrMonoMs(), (unsigned)aTy, (unsigned)KQrtrNode, (unsigned)aSrcPort, (unsigned)aDstNode,
-			(unsigned)aDstPort, (unsigned)aSize, (unsigned)total);
-		if (aTy == KQrtrTypeData && aSize > 0 && aSize <= 64)
-			DumpPacketWords(pkt + 32, aSize);
 		Dmb();
 		gTxHead = next;
+		NKern::FMSignal(&gQrtrLock);
+		if (aSrcPort < 0x20 || aSrcPort >= 0x30)
+			{
+			Kern::Printf("[qrtr] t=%ums TXQ ty=%u src=%u:%u dst=%u:%u size=%u wire=%d",
+				(unsigned)QrtrMonoMs(), (unsigned)aTy, (unsigned)KQrtrNode, (unsigned)aSrcPort, (unsigned)aDstNode,
+				(unsigned)aDstPort, (unsigned)aSize, (unsigned)total);
+			if (aTy == KQrtrTypeData && aSize > 0 && aSize <= 64)
+				DumpPacketWords(pkt + 32, aSize);
+			}
 		}
 
 	// One non-blocking QRTR v1 send straight to GLINK (TWcnQrtrTryFn) for TFTP window pumping.
@@ -403,28 +493,42 @@ namespace
 		{
 		TUint32 now = NKern::TickCount();
 		TUint32 stuckSince = 0;
-		while (gTxTail != gTxHead)
+		for (;;)
 			{
 			TInt ch = gQrtrChan;
 			if (ch <= 0)
 				return;
-			TInt r = Glink_TrySend(ch, gTxRing[gTxTail], gTxSize[gTxTail]);
+			static TUint8 sTxLocal[KTxMaxBytes];
+			TInt sz = 0;
+			NKern::FMWait(&gQrtrLock);
+			if (gTxTail == gTxHead)
+				{
+				NKern::FMSignal(&gQrtrLock);
+				return;
+				}
+			sz = gTxSize[gTxTail];
+			memcpy(sTxLocal, gTxRing[gTxTail], sz);
+			NKern::FMSignal(&gQrtrLock);
+			TInt r = Glink_TrySend(ch, sTxLocal, sz);
 			if (r == KErrNone)
 				{
+				NKern::FMWait(&gQrtrLock);
 				gTxTail = (gTxTail + 1) % KTxSlots;
 				++gTxOkCount;
+				NKern::FMSignal(&gQrtrLock);
 				stuckSince = 0;
 				continue;
 				}
-			// No remote intent or TX FIFO full yet: Glink_TrySend itself paces RX_INTENT_REQ; keep FIFO order.
 			if (!stuckSince)
 				stuckSince = now;
 			else if ((TUint32)(now - stuckSince) > (TUint32)NKern::TimerTicks(20000))
 				{
 				Kern::Printf("[qrtr] TX head stuck 20s (err=%d), dropping type=%u (drops so far=%u)",
-					r, (unsigned)ReadLe32(gTxRing[gTxTail] + 4), (unsigned)gTxDropCount);
+					r, (unsigned)ReadLe32(sTxLocal + 4), (unsigned)gTxDropCount);
+				NKern::FMWait(&gQrtrLock);
 				gTxTail = (gTxTail + 1) % KTxSlots;
 				++gTxDropCount;
+				NKern::FMSignal(&gQrtrLock);
 				stuckSince = now;
 				}
 			return;
@@ -529,9 +633,10 @@ namespace
 			{
 			Smp2p_Poll(KSmemHostModem);
 			if (Smp2p_In(KSmemHostModem, "slave-kernel", sk) == KErrNone && (sk & (KMssReady | KMssFatal)))
-				break;
+				{ gHubSlaveBits = sk; break; }
 			NKern::Sleep(NKern::TimerTicks(1));
 			}
+		gHubSlaveBits = sk;
 		Kern::Printf("[wcn] SMP2P post-boot slave-kernel=0x%x (ready=%u handover=%u fatal=%u)",
 			sk, (sk & KMssReady) ? 1 : 0, (sk & KMssHandover) ? 1 : 0, (sk & KMssFatal) ? 1 : 0);
 		if ((sk & KMssHandover) && !(sk & KMssFatal))
@@ -677,17 +782,12 @@ namespace
 					{
 				case KQrtrTypeData:
 					++dataIn;
-#if 0				// High-volume debug trace disabled in normal builds.
-					{
-					// Compact log of EVERY incoming DATA packet (~100-300 per boot): no port is allowed to swallow an indication silently.
-					const TUint8* d = local + 32;
-					TUint32 b0 = (size >= 1) ? d[0] : 0;
-					TUint32 qid = (size >= 7 && (b0 == 0 || b0 == 2 || b0 == 4)) ? ((TUint32)d[3] | ((TUint32)d[4] << 8)) : 0;
-					TUint32 qtx = (size >= 7 && (b0 == 0 || b0 == 2 || b0 == 4)) ? ((TUint32)d[1] | ((TUint32)d[2] << 8)) : 0;
-					Kern::Printf("[qrtr] D t=%u %u:%u->%u:%u sz=%u cf=%u b0=%u id=%x tx=%u",
-						(unsigned)QrtrMonoMs(), srcNode, srcPort, dstNode, dstPort, size, confirm, b0, (unsigned)qid, (unsigned)qtx);
-					}
-#endif
+					if (IsHubClientPort(dstPort))
+						{
+						WriteLe32(local + 16, 0);	// confirm_rx already handled by kernel
+						HubPushPkt(local, (TInt)(32 + size));
+						break;
+						}
 					WcnServices_OnData(QrtrSendRaw, QrtrTryDirect, srcNode, srcPort, dstPort, local + 32, (TInt)size);
 					break;
 
@@ -721,6 +821,8 @@ namespace
 							if (service != 0)
 								{
 								Kern::Printf("[qrtr] DEL_SERVER %u v%u i%u at %u:%u", service, iw & 0xff, iw >> 8, node, port);
+								HubCacheSrv(EFalse, service, iw, node, port);
+								HubPushPkt(local, (TInt)(32 + size));
 								WcnServices_OnServer(QrtrSendRaw, EFalse, service, iw, node, port);
 								}
 							break;
@@ -728,6 +830,8 @@ namespace
 						++serversSeen;
 						Kern::Printf("[qrtr] server %u v%u i%u at %u:%u%s", service, iw & 0xff, iw >> 8, node, port,
 							service == 69 ? "  <-- WLFW!" : "");
+						HubCacheSrv(ETrue, service, iw, node, port);
+						HubPushPkt(local, (TInt)(32 + size));
 						WcnServices_OnServer(QrtrSendRaw, ETrue, service, iw, node, port);
 						if (service == 69 && !wlfwSeen)
 							{
@@ -765,6 +869,9 @@ namespace
 			if ((TUint32)(NKern::TickCount() - lastSmpTick) >= (TUint32)NKern::TimerTicks(500))
 				{
 				lastSmpTick = NKern::TickCount();
+				TUint32 skNow = 0;
+				if (Smp2p_In(KSmemHostModem, "slave-kernel", skNow) == KErrNone)
+					gHubSlaveBits = skNow;
 				SmemCrashPoll();
 				}
 
@@ -824,6 +931,7 @@ namespace
 
 void AthenaWcn_StartAsync()
 	{
+	AthenaMss_ReserveMdt();
 	SThreadCreateInfo info;
 	info.iType = EThreadSupervisor;
 	info.iFunction = SmokeThread;
@@ -842,4 +950,106 @@ void AthenaWcn_StartAsync()
 		}
 	else
 		Kern::Printf("[wcn] failed to create R18 thread: %d", r);
+	}
+
+// ---- T2 HWHUB.EXE relay exports (called from athena_telhal.cpp) ----
+void WcnQrtr_GetState(TUint32 aOut[4])
+	{
+	TBool up = (gQrtrChan > 0);
+	aOut[0] = up ? 8u : 0u;
+	aOut[1] = 0u;
+	aOut[2] = gHubSlaveBits;
+	aOut[3] = up ? 1u : 0u;
+	}
+
+TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
+	{
+	if (!aPkt || aLen < 32 || aLen > KMaxQrtrWire)
+		return KErrArgument;
+	if (ReadLe32(aPkt) != 1)
+		return KErrArgument;
+	TUint32 ty = ReadLe32(aPkt + 4);
+	TUint32 srcPort = ReadLe32(aPkt + 12);
+	TUint32 size = ReadLe32(aPkt + 20);
+	TUint32 dstNode = ReadLe32(aPkt + 24);
+	TUint32 dstPort = ReadLe32(aPkt + 28);
+	if (32 + size > (TUint32)aLen)
+		return KErrArgument;
+
+	if (ty == KQrtrTypeHello)
+		{
+		// Synthesize modem HELLO + all cached NEW_SERVERs directly into HWHUB's RX ring; never duplicate on GLINK.
+		Kern::Printf("[hub-relay] HWHUB HELLO -> replying with cached modem servers");
+		HubPushCtrl(KQrtrTypeHello, KQrtrModemNode, KQrtrPortCtrl, KQrtrNode, KQrtrPortCtrl, 0, 0, 0, 0);
+		SCachedSrv snap[KMaxCachedSrvs];
+		TInt nSnap = 0;
+		NKern::FMWait(&gHubLock);
+		for (TInt i = 0; i < KMaxCachedSrvs; ++i)
+			if (gCachedSrvs[i].iValid)
+				snap[nSnap++] = gCachedSrvs[i];
+		NKern::FMSignal(&gHubLock);
+		for (TInt i = 0; i < nSnap; ++i)
+			HubPushCtrl(KQrtrTypeNewServer, KQrtrModemNode, KQrtrPortCtrl, KQrtrNode, KQrtrPortCtrl,
+				snap[i].iService, snap[i].iIw, snap[i].iNode, snap[i].iPort);
+		return KErrNone;
+		}
+	if (ty == KQrtrTypeNewServer || ty == KQrtrTypeDelServer || ty == KQrtrTypeNewLookup)
+		return KErrNone;	// kernel already owns and advertises RMTFS/Locator/TFTP/memshare/DIAG
+	if (ty == KQrtrTypeResumeTx)
+		return KErrNone;	// kernel handles modem flow control
+	if (ty == KQrtrTypeData)
+		{
+		if (!IsHubClientPort(srcPort))
+			return KErrNone;	// ignore HWHUB internal RMTFS/Locator/TFTP traffic
+		if (srcPort == 0x22 && size >= 7 && aPkt[32] == 0)
+			{
+			TUint16 txn = (TUint16)aPkt[33] | ((TUint16)aPkt[34] << 8);
+			TUint16 msgId = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
+			if (msgId == 0x0033)
+				{
+				// Swallow MODEMD's NAS SET_SYSTEM_SELECTION_PREFERENCE (voice-only 2G/3G downgrade)
+				// which triggers ipa_util.c:1089 IPA Assert ~1s after UNICOM LTE attaches.
+				// Reply synthetically with QMI success (res=0, err=0).
+				Kern::Printf("[hub-relay] suppressed MODEMD NAS SET_SYS_SEL (0x33) txn=%u -> synthetic OK", (unsigned)txn);
+				TUint8 resp[32 + 14];
+				TUint32 hdr[8] = { 1, KQrtrTypeData, dstNode, dstPort, 0, 14, KQrtrNode, srcPort };
+				for (TInt i = 0; i < 8; ++i) WriteLe32(resp + i * 4, hdr[i]);
+				resp[32] = 2;						// QMI response
+				resp[33] = (TUint8)txn; resp[34] = (TUint8)(txn >> 8);
+				resp[35] = 0x33; resp[36] = 0x00;	// msg_id = 0x0033
+				resp[37] = 7; resp[38] = 0;			// qmi len = 7
+				resp[39] = 0x02; resp[40] = 4; resp[41] = 0;	// TLV 0x02 RESULT len=4
+				resp[42] = 0; resp[43] = 0; resp[44] = 0; resp[45] = 0;
+				HubPushPkt(resp, sizeof(resp));
+				return KErrNone;
+				}
+			}
+		if (gQrtrChan <= 0)
+			return KErrNotReady;
+		QrtrSendRaw(ty, srcPort, dstNode, dstPort, aPkt + 32, (TInt)size);
+		return KErrNone;
+		}
+	return KErrNone;
+	}
+
+TInt WcnQrtr_RelayRecv(TUint8* aBuf, TInt aMaxLen)
+	{
+	if (!aBuf || aMaxLen < 32)
+		return KErrArgument;
+	NKern::FMWait(&gHubLock);
+	if (gHubRxTail == gHubRxHead)
+		{
+		NKern::FMSignal(&gHubLock);
+		return KErrNotReady;
+		}
+	TInt len = gHubRxSize[gHubRxTail];
+	if (len > aMaxLen)
+		{
+		NKern::FMSignal(&gHubLock);
+		return KErrOverflow;
+		}
+	memcpy(aBuf, gHubRxRing[gHubRxTail], len);
+	gHubRxTail = (gHubRxTail + 1) % KHubRxSlots;
+	NKern::FMSignal(&gHubLock);
+	return len;
 	}

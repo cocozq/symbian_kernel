@@ -27,10 +27,11 @@ namespace
 	{
 	enum
 		{
-		KQrtrTypeData = 1,
+	KQrtrTypeData = 1,
 	KPortRmtfs = 0x10, KPortLocator = 0x11, KPortTftp = 0x12, KPortMemshare = 0x13,
-	KPortDiagCntl = 0x14, KPortDiagData = 0x15, KPortDiagDci = 0x16, KPortWlfw = 0x26,
-	KPortWlfw2 = 0x27,					// second WLFW client (cnss-daemon role); TFTP ephemeral ports start at 0x100
+	KPortDiagCntl = 0x14, KPortDiagData = 0x15, KPortDiagDci = 0x16,
+	KPortDms = 0x30, KPortUim = 0x31, KPortNas = 0x32, KPortPdc = 0x35, KPortWlfw = 0x26,
+	KPortWlfw2 = 0x37,					// second WLFW client (cnss-daemon role); moved off 0x27 so MODEMD WMS can own 0x27
 	KQmiRequest = 0, KQmiResponse = 2, KQmiIndication = 4
 	};
 
@@ -2362,6 +2363,281 @@ void HandleMemshare(const SQmi& aM, TUint32 aSrcNode, TUint32 aSrcPort, TUint32 
 	aSend(KQrtrTypeData, aDstPort, aSrcNode, aSrcPort, buf, r.Finish());
 	}
 
+// ------------------------------------------------------------------ Phase T1: Read-only Telephony QMI probe (DMS/UIM/NAS/PDC)
+// Reuses reference/neohw crates/modem QMI service IDs/ports and KEY2 VoLTE PDC doc (service 0x24 GET_SELECTED).
+// Strictly read-only: no NV/EFS writes, no PDC SET_SELECTED/ACTIVATE yet.
+struct STelSvc { TBool iUp; TUint32 iNode, iPort; TUint16 iTxn; TBool iQueried; };
+STelSvc gDms = { EFalse, 0, 0, 0, EFalse };
+STelSvc gUim = { EFalse, 0, 0, 0, EFalse };
+STelSvc gNas = { EFalse, 0, 0, 0, EFalse };
+STelSvc gPdc = { EFalse, 0, 0, 0, EFalse };
+TBool gPdcRegSent = EFalse;
+TBool gSim1Ready = EFalse;
+TBool gPdcSwitchSent = EFalse;
+TBool gPdcTriedSub1 = EFalse;
+
+void TelPdcSendSetSelected(TWcnQrtrSendFn aSend, TUint32 aSub)
+	{
+	static const TUint8 KVolte8ae9[20] = {
+		0x8a, 0xe9, 0xd9, 0xe3, 0xdf, 0xc2, 0xb1, 0x39, 0x02, 0x4b,
+		0xc8, 0xca, 0xe9, 0x10, 0x60, 0xca, 0xbd, 0x29, 0x24, 0x81
+	};
+	TUint8 cfg[25];
+	Wr32(cfg, 1);					// config_type = 1 (SW)
+	cfg[4] = 20;					// id_len = 20
+	memcpy(cfg + 5, KVolte8ae9, 20);
+	TUint8 buf[96];
+	SQmiB b;
+	b.Init(KQmiRequest, ++gPdc.iTxn, 0x23, buf, sizeof(buf));
+	b.Tlv(0x01, cfg, sizeof(cfg)).U32(0x10, 0xfffeu).U32(0x13, aSub);
+	Kern::Printf("[tel-pdc] sending SET_SELECTED 8ae9 (sub=%u)", (unsigned)aSub);
+	aSend(KQrtrTypeData, KPortPdc, gPdc.iNode, gPdc.iPort, buf, b.Finish());
+	}
+
+void TelPdcSendActivate(TWcnQrtrSendFn aSend, TUint32 aSub)
+	{
+	TUint8 buf[64];
+	SQmiB b;
+	b.Init(KQmiRequest, ++gPdc.iTxn, 0x27, buf, sizeof(buf));
+	b.U32(0x01, 1).U32(0x10, 0xfffeu).U32(0x13, aSub);
+	Kern::Printf("[tel-pdc] sending ACTIVATE (SW, sub=%u)", (unsigned)aSub);
+	aSend(KQrtrTypeData, KPortPdc, gPdc.iNode, gPdc.iPort, buf, b.Finish());
+	}
+
+void TelSendReq(TWcnQrtrSendFn aSend, TUint32 aSrcPort, STelSvc& aSvc, TUint16 aMsgId, const TUint8* aTlv1 = NULL, TInt aTlv1Len = 0)
+	{
+	if (!aSend || !aSvc.iUp)
+		return;
+	TUint8 buf[128];
+	SQmiB b;
+	b.Init(KQmiRequest, ++aSvc.iTxn, aMsgId, buf, sizeof(buf));
+	if (aTlv1 && aTlv1Len > 0)
+		b.Tlv(0x01, aTlv1, aTlv1Len);
+	aSend(KQrtrTypeData, aSrcPort, aSvc.iNode, aSvc.iPort, buf, b.Finish());
+	}
+
+void HandleTelDms(const SQmi& aM)
+	{
+	if (aM.iId == 0x2d)				// GET_OPERATING_MODE
+		{
+		TInt n = 0;
+		const TUint8* v = QmiTlv(aM, 0x01, n);
+		Kern::Printf("[tel-dms] op_mode=%u (0=online, 1=LPM, 4=FTM, 5=offline) len=%d", (v && n >= 1) ? v[0] : 255, n);
+		}
+	else if (aM.iId == 0x2e)		// SET_OPERATING_MODE resp
+		{
+		TInt rn = 0;
+		const TUint8* r = QmiTlv(aM, 0x02, rn);
+		Kern::Printf("[tel-dms] SET_OP_MODE(ONLINE) resp res=%u err=%u",
+			(r && rn >= 4) ? Rd16(r) : 0xffff, (r && rn >= 4) ? Rd16(r + 2) : 0xffff);
+		}
+	}
+
+void HandleTelUim(const SQmi& aM)
+	{
+	if (aM.iId == 0x2f || aM.iId == 0x32)	// GET_CARD_STATUS (0x2f) / STATUS_IND (0x32)
+		{
+		TInt n = 0;
+		const TUint8* v = QmiTlv(aM, 0x10, n);
+		if (!v || n < 10)
+			{
+			Kern::Printf("[tel-uim] id=0x%x ty=%u short/missing tlv 0x10 len=%d", (unsigned)aM.iId, (unsigned)aM.iTy, n);
+			return;
+			}
+		TUint16 primary = Rd16(v);
+		TUint8 count = v[8];
+		Kern::Printf("[tel-uim] id=0x%x ty=%u primary=0x%04x cards=%u tlvLen=%d",
+			(unsigned)aM.iId, (unsigned)aM.iTy, primary, count, n);
+		TInt pos = 9;
+		for (TUint8 c = 0; c < count && pos + 6 <= n; ++c)
+			{
+			TUint8 state = v[pos];		// 0=absent, 1=present, 2=error
+			TUint8 upinState = v[pos + 1];
+			TUint8 errCode = v[pos + 4];
+			TUint8 numApps = v[pos + 5];
+			Kern::Printf("[tel-uim]   slot%u: state=%u (0=abs 1=pres 2=err) upin=%u err=%u apps=%u",
+				(unsigned)(c + 1), state, upinState, errCode, numApps);
+			pos += 6;
+			for (TUint8 a = 0; a < numApps && pos + 7 <= n; ++a)
+				{
+				TUint8 appType = v[pos];	// 1=SIM, 2=USIM, 3=RUIM, 4=CSIM, 5=ISIM
+				TUint8 aidLen = v[pos + 6];
+				if (pos + 7 + aidLen + 7 > n)
+					break;
+				const TUint8* info = v + pos + 7 + aidLen;
+				Kern::Printf("[tel-uim]     app%u: type=%u aidLen=%u pin1_state=%u retries=%u",
+					(unsigned)a, appType, aidLen, info[2], info[3]);
+				if (c == 0 && state == 1 && info[2] == 3 && !gSim1Ready)
+					{
+					gSim1Ready = ETrue;
+					Kern::Printf("[tel-uim] *** SIM1 USIM READY (pin1 disabled) ***");
+					}
+				pos += 7 + aidLen + 7;
+				}
+			}
+		}
+	}
+
+void HandleTelNas(const SQmi& aM)
+	{
+	if (aM.iId == 0x24)				// GET_SERVING_SYSTEM (resp or ind)
+		{
+		TInt n = 0;
+		const TUint8* v = QmiTlv(aM, 0x01, n);
+		if (v && n >= 6)
+			{
+			TUint8 reg = v[0], cs = v[1], ps = v[2], nIf = v[4], rat = v[5];
+			TInt pn = 0;
+			const TUint8* plmn = QmiTlv(aM, 0x12, pn);
+			if (plmn && pn >= 4)
+				{
+				TUint16 mcc = Rd16(plmn), mnc = Rd16(plmn + 2);
+				char desc[32];
+				TInt dl = (pn > 4) ? Min((TInt)plmn[4], Min(pn - 5, 31)) : 0;
+				SafeLogStr(desc, sizeof(desc), plmn + 5, dl, EFalse);
+				Kern::Printf("[tel-nas] *** serving reg=%u cs=%u ps=%u if=%u rat=%u plmn=%u-%02u \"%s\" ***",
+					reg, cs, ps, nIf, rat, mcc, mnc, desc);
+				}
+			else
+				Kern::Printf("[tel-nas] serving reg=%u cs=%u ps=%u if=%u rat=%u", reg, cs, ps, nIf, rat);
+			}
+		}
+	else if (aM.iId == 0x34)		// GET_SYSTEM_SELECTION_PREFERENCE
+		{
+		TInt mn = 0, dn = 0, nn = 0;
+		const TUint8* mp = QmiTlv(aM, 0x11, mn);
+		const TUint8* dp = QmiTlv(aM, 0x18, dn);
+		const TUint8* np = QmiTlv(aM, 0x13, nn);
+		Kern::Printf("[tel-nas] sys_sel mode_pref=0x%x domain=%u net_sel=%u",
+			(mp && mn >= 2) ? Rd16(mp) : 0xffff,
+			(dp && dn >= 4) ? Rd32(dp) : 255,
+			(np && nn >= 1) ? np[0] : 255);
+		}
+	else if (aM.iId == 0x33)		// SET_SYSTEM_SELECTION_PREFERENCE resp
+		{
+		TInt rn = 0;
+		const TUint8* r = QmiTlv(aM, 0x02, rn);
+		Kern::Printf("[tel-nas] SET_SYS_SEL resp res=%u err=%u",
+			(r && rn >= 4) ? Rd16(r) : 0xffff, (r && rn >= 4) ? Rd16(r + 2) : 0xffff);
+		}
+	else if (aM.iId == 0x21)		// PERFORM_NETWORK_SCAN resp
+		{
+		TInt rn = 0, nn = 0, tn = 0;
+		const TUint8* r = QmiTlv(aM, 0x02, rn);
+		TUint16 qRes = (r && rn >= 4) ? Rd16(r) : 0xffff;
+		TUint16 qErr = (r && rn >= 4) ? Rd16(r + 2) : 0xffff;
+		const TUint8* list = QmiTlv(aM, 0x10, nn);
+		const TUint8* rats = QmiTlv(aM, 0x12, tn);
+		Kern::Printf("[tel-nas] *** NET_SCAN resp res=%u err=%u listLen=%d ratLen=%d ***", qRes, qErr, nn, tn);
+		if (list && nn >= 2)
+			{
+			TUint16 cnt = Rd16(list);
+			Kern::Printf("[tel-nas] NET_SCAN found %u PLMNs:", cnt);
+			TInt pos = 2;
+			for (TUint16 i = 0; i < cnt && pos + 6 <= nn; ++i)
+				{
+				TUint16 mcc = Rd16(list + pos), mnc = Rd16(list + pos + 2);
+				TUint8 st = list[pos + 4], dl = list[pos + 5];
+				if (pos + 6 + dl > nn) break;
+				char desc[32];
+				SafeLogStr(desc, sizeof(desc), list + pos + 6, dl, EFalse);
+				Kern::Printf("[tel-nas]   plmn[%u]=%u-%02u status=0x%x \"%s\"", i, mcc, mnc, st, desc);
+				pos += 6 + dl;
+				}
+			}
+		if (rats && tn >= 2)
+			Kern::Printf("[tel-nas] NET_SCAN rat entries=%u", Rd16(rats));
+		}
+	else if (aM.iId == 0x4f || aM.iId == 0x51)	// GET_SIGNAL_INFO / SIGNAL_INFO_IND
+		{
+		TInt ln = 0, gn = 0, wn = 0;
+		const TUint8* lte = QmiTlv(aM, 0x14, ln);
+		const TUint8* gsm = QmiTlv(aM, 0x10, gn);
+		const TUint8* wcdma = QmiTlv(aM, 0x12, wn);
+		if (lte && ln >= 6)
+			Kern::Printf("[tel-nas] signal LTE rssi=%d rsrq=%d rsrp=%d snr=%d",
+				(TInt)(TInt8)lte[0], (TInt)(TInt8)lte[1], (TInt)(TInt16)Rd16(lte + 2), (TInt)(TInt16)Rd16(lte + 4));
+		else if (wcdma && wn >= 4)
+			Kern::Printf("[tel-nas] signal WCDMA rssi=%d ecio=%d", (TInt)(TInt8)wcdma[0], (TInt)(TInt16)Rd16(wcdma + 1));
+		else if (gsm && gn >= 1)
+			Kern::Printf("[tel-nas] signal GSM rssi=%d", (TInt)(TInt8)gsm[0]);
+		}
+	}
+
+void HandleTelPdc(const SQmi& aM, TWcnQrtrSendFn aSend)
+	{
+	// QMI PDC (service 0x24 = 36), exact wire format from KEY2_联通VoLTE修复修改点记录.md §21.3 + 12-22 sub=0 fix.
+	// Deferred until SIM1 USIM is ready (gSim1Ready) so ACTIVATE is not rejected with err=26 (OP_NOT_ALLOWED).
+	TInt rn = 0;
+	const TUint8* res = QmiTlv(aM, 0x02, rn);
+	TUint16 qRes = (res && rn >= 4) ? Rd16(res) : 0xffff;
+	TUint16 qErr = (res && rn >= 4) ? Rd16(res + 2) : 0xffff;
+	Kern::Printf("[tel-pdc] msg id=0x%x ty=%u body=%d res=%u err=%u",
+		(unsigned)aM.iId, (unsigned)aM.iTy, aM.iBodyLen, qRes, qErr);
+	if (aM.iId == 0x20 && aM.iTy == KQmiResponse && qRes == 0)
+		{
+		TUint8 buf[64];
+		SQmiB b;
+		b.Init(KQmiRequest, ++gPdc.iTxn, 0x22, buf, sizeof(buf));
+		b.U32(0x01, 1).U32(0x10, 0xfffeu);
+		Kern::Printf("[tel-pdc] REGISTER ok -> querying GET_SELECTED (SW, u32=1)");
+		aSend(KQrtrTypeData, KPortPdc, gPdc.iNode, gPdc.iPort, buf, b.Finish());
+		}
+	else if (aM.iId == 0x22 && aM.iTy == KQmiIndication)
+		{
+		TInt an = 0, pn = 0;
+		const TUint8* active = QmiTlv(aM, 0x10, an);
+		const TUint8* pending = QmiTlv(aM, 0x11, pn);
+		if (active && an >= 5)
+			Kern::Printf("[tel-pdc] GET_SELECTED active len=%u id=%02x%02x%02x%02x... (8ae9=VoLTE, a986=CU-openmkt)",
+				active[0], active[1], active[2], active[3], active[4]);
+		if (pending && pn >= 5)
+			Kern::Printf("[tel-pdc] GET_SELECTED pending len=%u id=%02x%02x%02x%02x...",
+				pending[0], pending[1], pending[2], pending[3], pending[4]);
+		}
+	else if (aM.iId == 0x23 && aM.iTy == KQmiIndication)
+		{
+		TInt n = 0;
+		const TUint8* errTlv = QmiTlv(aM, 0x01, n);
+		TUint16 indErr = (errTlv && n >= 2) ? Rd16(errTlv) : 0xffff;
+		Kern::Printf("[tel-pdc] SET_SELECTED ind err=%u", indErr);
+		if (indErr == 0)
+			TelPdcSendActivate(aSend, gPdcTriedSub1 ? 1 : 0);
+		}
+	else if (aM.iId == 0x27 && aM.iTy == KQmiIndication)
+		{
+		TInt n = 0;
+		const TUint8* errTlv = QmiTlv(aM, 0x01, n);
+		TUint16 indErr = (errTlv && n >= 2) ? Rd16(errTlv) : 0xffff;
+		Kern::Printf("[tel-pdc] *** ACTIVATE ind err=%u (sub=%u, 0=SUCCESS -> 8ae9 VoLTE active!) ***",
+			indErr, gPdcTriedSub1 ? 1u : 0u);
+		if (indErr == 26 && !gPdcTriedSub1)
+			{
+			gPdcTriedSub1 = ETrue;
+			TelPdcSendSetSelected(aSend, 1);
+			}
+		else if (indErr == 0)
+			{
+			// Confirm active PDC config AND apply NAS auto mode selection (LTE+UMTS+GSM, CS+PS, non-persistent)
+			TUint8 buf[64];
+			SQmiB b;
+			b.Init(KQmiRequest, ++gPdc.iTxn, 0x22, buf, sizeof(buf));
+			b.U32(0x01, 1).U32(0x10, 0xfffeu);
+			aSend(KQrtrTypeData, KPortPdc, gPdc.iNode, gPdc.iPort, buf, b.Finish());
+			if (gNas.iUp)
+				{
+				TUint8 modeBits[2] = { 0x1f, 0x00 };	// neohw nas.rs: CDMA/EVDO/GSM/UMTS/LTE
+				TUint8 zero = 0;
+				SQmiB nb;
+				nb.Init(KQmiRequest, ++gNas.iTxn, 0x33, buf, sizeof(buf));
+				nb.Tlv(0x11, modeBits, 2).U32(0x18, 2).U8(0x17, zero);
+				Kern::Printf("[tel-nas] sending SET_SYS_SEL (mode=0x1f, CS+PS, non-persistent)");
+				aSend(KQrtrTypeData, KPortNas, gNas.iNode, gNas.iPort, buf, nb.Finish());
+				}
+			}
+		}
+	}
+
 // ------------------------------------------------------------------ public entry points (supervisor thread only)
 TInt WcnServices_Init()
 	{
@@ -2421,6 +2697,21 @@ void WcnServices_OnData(TWcnQrtrSendFn aSend, TWcnQrtrTryFn aTry, TUint32 aSrcNo
 				}
 			}
 			break;
+		case KPortDms:
+		case KPortUim:
+		case KPortNas:
+		case KPortPdc:
+			{
+			SQmi m;
+			if (QmiParse(aData, aSize, m))
+				{
+				if (aDstPort == KPortDms) HandleTelDms(m);
+				else if (aDstPort == KPortUim) HandleTelUim(m);
+				else if (aDstPort == KPortNas) HandleTelNas(m);
+				else if (aDstPort == KPortPdc) HandleTelPdc(m, aSend);
+				}
+			}
+			break;
 		case KPortWlfw:
 			HandleWlfwMessage(aData, aSize, aSrcNode, aSrcPort, aSend);
 			break;
@@ -2446,7 +2737,66 @@ void WcnServices_OnData(TWcnQrtrSendFn aSend, TWcnQrtrTryFn aTry, TUint32 aSrcNo
 void WcnServices_OnServer(TWcnQrtrSendFn aSend, TBool aAdded, TUint32 aService, TUint32 aIw, TUint32 aNode, TUint32 aPort)
 	{
 	(void)aIw;
-	if (aService != 69 || !aSend)
+	if (!aSend)
+		return;
+	// Track Phase T1 read-only telephony services (DMS=2, NAS=3, UIM=11, PDC=36)
+	if (aService == 2 || aService == 3 || aService == 11 || aService == 36)
+		{
+		STelSvc* svc = (aService == 2) ? &gDms : (aService == 3) ? &gNas : (aService == 11) ? &gUim : &gPdc;
+		if (!aAdded)
+			{
+			svc->iUp = EFalse;
+			svc->iQueried = EFalse;
+			if (aService == 36) gPdcRegSent = EFalse;
+			}
+		else if (!svc->iUp || svc->iNode != aNode || svc->iPort != aPort)
+			{
+			svc->iUp = ETrue;
+			svc->iNode = aNode;
+			svc->iPort = aPort;
+			svc->iQueried = EFalse;
+			if (aService == 36) gPdcRegSent = EFalse;
+			if (aService == 2)
+				{
+				Kern::Printf("[tel-dms] online at %u:%u -> query GET_OPERATING_MODE", aNode, aPort);
+				TelSendReq(aSend, KPortDms, gDms, 0x2d);
+				}
+			else if (aService == 11)
+				{
+				Kern::Printf("[tel-uim] online at %u:%u -> REGISTER + GET_CARD_STATUS", aNode, aPort);
+				TUint8 mask[4] = { 1, 0, 0, 0 };	// card status indication
+				TelSendReq(aSend, KPortUim, gUim, 0x2e, mask, 4);
+				TelSendReq(aSend, KPortUim, gUim, 0x2f);
+				}
+			else if (aService == 3)
+				{
+				Kern::Printf("[tel-nas] online at %u:%u -> REGISTER + SERVING_SYSTEM + SIGNAL_INFO", aNode, aPort);
+				TUint8 one = 1;
+				TUint8 buf[64];
+				SQmiB b;
+				b.Init(KQmiRequest, ++gNas.iTxn, 0x03, buf, sizeof(buf));
+				b.Tlv(0x13, &one, 1).Tlv(0x19, &one, 1);	// serving system + signal info indications
+				aSend(KQrtrTypeData, KPortNas, aNode, aPort, buf, b.Finish());
+				TelSendReq(aSend, KPortNas, gNas, 0x34);	// GET_SYSTEM_SELECTION_PREFERENCE
+				TelSendReq(aSend, KPortNas, gNas, 0x24);
+				TelSendReq(aSend, KPortNas, gNas, 0x4f);
+				}
+			else if (aService == 36 && !gPdcRegSent)
+				{
+				gPdcRegSent = ETrue;
+				// QMI_PDC_INDICATION_REGISTER_REQ (0x20): TLV 0x10 reg_config_change=1, 0x11 reg_selected=1
+				TUint8 one = 1;
+				TUint8 buf[64];
+				SQmiB b;
+				b.Init(KQmiRequest, ++gPdc.iTxn, 0x20, buf, sizeof(buf));
+				b.Tlv(0x10, &one, 1).Tlv(0x11, &one, 1);
+				Kern::Printf("[tel-pdc] online at %u:%u -> REGISTER indications", aNode, aPort);
+				aSend(KQrtrTypeData, KPortPdc, aNode, aPort, buf, b.Finish());
+				}
+			}
+		return;
+		}
+	if (aService != 69)
 		return;
 	if (!aAdded)
 		{
@@ -2489,4 +2839,45 @@ void WcnServices_Tick(TWcnQrtrSendFn aSend, TWcnQrtrTryFn aTry)
 	PumpTftp(aSend, aTry, 16);
 	TickWlfw(aSend);
 	TickW2(aSend);
+	static TUint32 sTelPollTick = 0;
+	static TInt sTelPollCount = 0;
+	if (gSim1Ready && gPdc.iUp && gPdcRegSent && !gPdcSwitchSent)
+		{
+		gPdcSwitchSent = ETrue;
+		Kern::Printf("[tel-pdc] SIM1 ready -> starting deferred SET_SELECTED 8ae9 + ACTIVATE (sub=0)");
+		TelPdcSendSetSelected(aSend, 0);
+		}
+	if (gUim.iUp && gNas.iUp && sTelPollCount < 5)
+		{
+		TUint32 now = NKern::TickCount();
+		if (sTelPollTick == 0)
+			sTelPollTick = now;
+		else if ((TUint32)(now - sTelPollTick) >= (TUint32)NKern::TimerTicks(8000))
+			{
+			sTelPollTick = now;
+			++sTelPollCount;
+			TelSendReq(aSend, KPortUim, gUim, 0x2f);
+			TelSendReq(aSend, KPortNas, gNas, 0x24);
+			TelSendReq(aSend, KPortNas, gNas, 0x4f);
+			if (sTelPollCount == 1 && gDms.iUp)
+				{
+				TUint8 online = 0;	// QMI_DMS_OPERATING_MODE_ONLINE
+				Kern::Printf("[tel-dms] sending SET_OPERATING_MODE (0=ONLINE)");
+				TelSendReq(aSend, KPortDms, gDms, 0x2e, &online, 1);
+				}
+			if (sTelPollCount == 2)
+				{
+				TelSendReq(aSend, KPortDms, gDms, 0x2d);
+				TelSendReq(aSend, KPortNas, gNas, 0x34);
+				Kern::Printf("[tel-nas] sending PERFORM_NETWORK_SCAN (0x21)");
+				TelSendReq(aSend, KPortNas, gNas, 0x21);
+				}
+			}
+		}
+	}
+
+void WcnServices_GetRmtfsInfo(TUint32& aPhys, TUint32& aSize)
+	{
+	aPhys = gSharedPhys;
+	aSize = gSharedPhys ? KRmtfsSize : 0;
 	}

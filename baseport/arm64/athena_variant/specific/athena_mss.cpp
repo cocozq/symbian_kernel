@@ -402,14 +402,20 @@ namespace
 		return aP.iType == 1 && (aP.iFlags & 0x07000000u) != 0x02000000u && aP.iMemsz != 0;
 		}
 
+	static TPhysAddr gReservedMdtPhys = 0;
+
 	TInt AuthMdtAndLoadSegments(const TUint8* aMdt, TUint32 aMdtLen)
 		{
 		// ---- pil_msa_auth_modem_mdt: 4 KB-aligned physically contiguous metadata, assigned to MSS_MSA, RMB handshake
-		TPhysAddr mdataPhys = 0;
+		TPhysAddr mdataPhys = gReservedMdtPhys;
 		DPlatChunkHw* mdataChunk = NULL;
-		NKern::ThreadEnterCS();
-		TInt r = Epoc::AllocPhysicalRam(0x3000, mdataPhys);
-		NKern::ThreadLeaveCS();
+		TInt r = KErrNone;
+		if (!mdataPhys)
+			{
+			NKern::ThreadEnterCS();
+			r = Epoc::AllocPhysicalRam(0x3000, mdataPhys);
+			NKern::ThreadLeaveCS();
+			}
 		if (r != KErrNone || !mdataPhys)
 			{
 			Kern::Printf("[mss] metadata AllocPhysicalRam failed r=%d", r);
@@ -431,7 +437,9 @@ namespace
 		TUint8* mdataVa = (TUint8*)mdataChunk->LinearAddress();
 		memclr(mdataVa, 0x3000);
 		memcpy(mdataVa, aMdt, aMdtLen);
-		Dmb();
+		for (TInt off = 0; off < 0x3000; off += 64)
+			__asm__ __volatile__("dc civac, %0" :: "r"(mdataVa + off) : "memory");
+		__asm__ __volatile__("dsb sy" ::: "memory");
 		Kern::Printf("[mss] metadata buffer phys=%08x len=%u", (unsigned)mdataPhys, (unsigned)aMdtLen);
 
 		r = AssignToSubsys((TUint32)mdataPhys, 0x3000, "mdt-to-msa");
@@ -705,6 +713,23 @@ namespace
 
 // Runs on our own supervisor thread context. Exception trapping is done ONCE by the caller's outer XTRAP in
 // athena_wcn_bringup.cpp (XTRAP must never be nested: nested TTrap frames interfere and let faults escape).
+void AthenaMss_ReserveMdt()
+	{
+	if (gReservedMdtPhys)
+		return;
+	TPhysAddr p = 0;
+	NKern::ThreadEnterCS();
+	TInt r = Epoc::AllocPhysicalRam(0x3000, p);
+	NKern::ThreadLeaveCS();
+	if (r == KErrNone && p)
+		{
+		gReservedMdtPhys = p;
+		Kern::Printf("[mss] early-reserved MDT metadata buffer phys=%08x (+0x3000)", (unsigned)p);
+		}
+	else
+		Kern::Printf("[mss] early-reserve MDT buffer failed r=%d", r);
+	}
+
 TInt AthenaMss_BootModem()
 	{
 	return BootBody();

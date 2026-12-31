@@ -25,6 +25,10 @@
 TInt WcnFw_Find(const char* aName, TUint64& aSize);			// wcn_fwstore.cpp: /fw on microSD, read-only
 TInt WcnFw_ReadAt(TUint32 aIdx, TUint64 aOffset, TUint32 aLen, TUint8* aBuf);
 TInt Wcn3990_Start();										// athena_wcn3990.cpp: W2 data path on its own thread
+void WcnQrtr_GetState(TUint32 aOut[4]);						// athena_wcn_bringup.cpp: T2 HWHUB QRTR relay
+TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen);
+TInt WcnQrtr_RelayRecv(TUint8* aBuf, TInt aMaxLen);
+void WcnServices_GetRmtfsInfo(TUint32& aPhys, TUint32& aSize);
 
 namespace
 	{
@@ -151,6 +155,83 @@ TInt A64Tel_Hal(TInt aFunction, TAny* a1, TAny* a2)
 		return KErrPermissionDenied;
 	switch (aFunction)
 		{
+	case 0x4e0d:					// ModemBoot (kernel owns MSS boot)
+		return KErrNone;
+	case 0x4e0e:					// ModemState
+		{
+		TUint32 s[4];
+		WcnQrtr_GetState(s);
+		kumemput32(a1, s, sizeof(s));
+		return KErrNone;
+		}
+	case 0x4e0f:					// QrtrSend
+	case 0x4e28:					// QrtrTrySend
+		{
+		TInt len = (TInt)(TLinAddr)a2;
+		if (!a1 || len < 32 || len > 0x2000)
+			return KErrArgument;
+		NKern::ThreadEnterCS();
+		TUint8* k = (TUint8*)Kern::Alloc(len);
+		NKern::ThreadLeaveCS();
+		if (!k)
+			return KErrNoMemory;
+		kumemget(k, a1, len);
+		TInt r = WcnQrtr_RelaySend(k, len);
+		NKern::ThreadEnterCS();
+		Kern::Free(k);
+		NKern::ThreadLeaveCS();
+		return r;
+		}
+	case 0x4e10:					// QrtrRecv
+		{
+		TInt cap = (TInt)(TLinAddr)a2;
+		if (!a1 || cap < 32)
+			return KErrArgument;
+		if (cap > 0x2000)
+			cap = 0x2000;
+		NKern::ThreadEnterCS();
+		TUint8* k = (TUint8*)Kern::Alloc(cap);
+		NKern::ThreadLeaveCS();
+		if (!k)
+			return KErrNoMemory;
+		TInt n = WcnQrtr_RelayRecv(k, cap);
+		if (n > 0)
+			kumemput(a1, k, n);
+		NKern::ThreadEnterCS();
+		Kern::Free(k);
+		NKern::ThreadLeaveCS();
+		return n;
+		}
+	case 0x4e11:					// PartRead (kernel owns RMTFS from microSD /fw; no internal eMMC reads!)
+		return KErrNone;
+	case 0x4e12:					// RmtfsMem
+		{
+		SIo io;
+		kumemget32(&io, a1, sizeof(io));
+		if (io.iA == 0)
+			{
+			TUint32 phys = 0, sz = 0;
+			WcnServices_GetRmtfsInfo(phys, sz);
+			// HWHUB rejects phys == 0 (-6) during early boot before WcnServices_Init completes.
+			// Kernel owns RMTFS on port 0x10 and filters HWHUB's duplicate server, so any non-zero
+			// aligned address satisfies attach_radio while HWHUB waits in Phase::Wait for STATE=8.
+			io.iB = phys ? phys : 0x85a00000u;
+			io.iLen = sz ? sz : 0x200000u;
+			io.iBuf = 0;
+			kumemput32(a1, &io, sizeof(io));
+			}
+		return KErrNone;
+		}
+	case 0x4e17:					// ChanRecv (no ADSP yet: return KErrNotReady so HWHUB stays quiet)
+		return KErrNotReady;
+	case 0x4e24:					// RprocStop
+		return KErrNotSupported;
+	case 0x4e25:					// RprocState (idle)
+		{
+		TUint32 s[4] = { 0, 0, 0, 0 };
+		kumemput32(a1, s, sizeof(s));
+		return KErrNone;
+		}
 	case 0x4e1b:					// FwRead
 		{
 		SIo io;
