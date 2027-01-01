@@ -2958,15 +2958,57 @@ namespace IpaV26
 			{
 			if (aM.iId == 0x35 || aM.iId == 0x20 || aM.iId == 0x23 || aM.iId == 0x27)
 				{
-				TUint8 buf[32], ok4[4] = { 0, 0, 0, 0 };
+				// Single-threaded bring-up supervisor: keep large QMI reply buffers static to avoid stack pressure.
+				static TUint8 sBuf[384];
+				static TUint8 sHlist[1 + 32 * 8];
+				TUint8 ok4[4] = { 0, 0, 0, 0 };
 				SQmiB b;
-				b.Init(KQmiResponse, aM.iTxn, aM.iId, buf, sizeof(buf));
+				b.Init(KQmiResponse, aM.iTxn, aM.iId, sBuf, sizeof(sBuf));
 				b.Tlv(0x02, ok4, 4);
-				aSend(KQrtrTypeData, KPortIpa, aSrcNode, aSrcPort, buf, b.Finish());
+				// KEY2 ipa_qmi_service_v01.c:
+				//   0x23 = QMI_IPA_INSTALL_FILTER_RULE_REQ_V01 (TLV 0x10 = filter_spec_list)
+				//   0x27 = QMI_IPA_CONFIG_REQ_V01              (TLV 0x10 = peripheral_type u32)
+				if (aM.iId == 0x23)
+					{
+					TInt fn = 0;
+					const TUint8* fl = QmiTlv(aM, 0x10, fn);
+					if (fl && fn >= 1)
+						{
+						TUint8 cnt = fl[0];
+						TInt stride = cnt ? (fn - 1) / (TInt)cnt : 0;
+						TInt rem = cnt ? (fn - 1) % (TInt)cnt : 0;
+						Kern::Printf("[ipa26] 0x23 INSTALL_FILTER_RULE tlv10 fn=%d cnt=%u stride=%d rem=%d",
+							fn, (unsigned)cnt, stride, rem);
+						if (cnt > 0 && cnt <= 32 && stride >= 8 && rem == 0)
+							{
+							sHlist[0] = cnt;
+							for (TUint8 i = 0; i < cnt; ++i)
+								{
+								const TUint8* entry = fl + 1 + (TInt)i * stride;
+								TUint32 specId = Rd32(entry);
+								TUint32 hdl = 0x69u + i;	// UL_FILTER_RULE_HANDLE_START + i
+								Wr32(sHlist + 1 + (TInt)i * 8, specId);
+								Wr32(sHlist + 1 + (TInt)i * 8 + 4, hdl);
+								if (i < 4)
+									Kern::Printf("[ipa26]   rule[%u] specId=%u -> hdl=0x%x",
+										(unsigned)i, (unsigned)specId, (unsigned)hdl);
+								}
+							b.Tlv(0x10, sHlist, 1 + (TInt)cnt * 8);
+							Kern::Printf("[ipa26] 0x23 reply TLV 0x10 cnt=%u (handles 0x69..0x%x)", (unsigned)cnt, (unsigned)(0x69u + cnt - 1));
+							}
+						}
+					}
+				if (aM.iId == 0x27)
+					{
+					TInt pn = 0;
+					const TUint8* pv = QmiTlv(aM, 0x10, pn);
+					Kern::Printf("[ipa26] RX CONFIG_REQ (0x27) from %u:%u periph=%u (pn=%d) -> OK",
+						(unsigned)aSrcNode, (unsigned)aSrcPort, (pv && pn >= 4) ? (unsigned)Rd32(pv) : 0u, pn);
+					}
+				aSend(KQrtrTypeData, KPortIpa, aSrcNode, aSrcPort, sBuf, b.Finish());
 				if (aM.iId == 0x35) { gModemReadyInd = ETrue; Kern::Printf("[ipa26] RX DRIVER_INIT_COMPLETE (0x35) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
 				if (aM.iId == 0x20) { gIndReg = ETrue; gIndNode = aSrcNode; gIndPort = aSrcPort; Kern::Printf("[ipa26] RX INDICATION_REGISTER (0x20) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
-				if (aM.iId == 0x23) { Kern::Printf("[ipa26] RX CONFIG_REQ (0x23) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
-				if (aM.iId == 0x27) { Kern::Printf("[ipa26] RX INSTALL_FILTER_RULE (0x27) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
+				if (aM.iId == 0x23) { Kern::Printf("[ipa26] RX INSTALL_FILTER_RULE (0x23) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
 				MaybeSendComplete(aSend);
 				}
 			else
