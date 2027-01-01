@@ -487,6 +487,9 @@ namespace
 	TBool IsAllowedWifiVote(TUint32 aSet, TUint32 aType, TUint32 aResId,
 				const TUint32* aKeys, const TUint32* aVals, TInt aCount)
 		{
+		if (aType == KLdobType && aSet == 0 && aResId == 3)
+			return aCount == 2 && aKeys[0] == KKeySwen && aVals[0] == 1 &&
+				aKeys[1] == KKeyUv && aVals[1] == 2950000;
 		if (aType == KLdoaType && aSet == 0)
 			{
 			if (aResId == 5)
@@ -1067,7 +1070,14 @@ static TInt AudioPowerVoteBody()
 	TInt r = SendKvpVote(0, KLdoaType, 13, keys, vals, 2, "audio-l13");
 	if (r == KErrNone)
 		Say("Audio pm660_l13 (1.8V) ACKed");
-	return r;
+	// pm660l_l3 (ldob3): 2.95 V switch_vdd-supply for 3.5mm headphone switch (sdm660-bbry-athena.dtsi:817, sdm660-common.c:3456)
+	const TUint32 swVals[2] = { 1, 2950000 };
+	TInt rSw = SendKvpVote(0, KLdobType, 3, keys, swVals, 2, "audio-hph-l3");
+	if (rSw == KErrNone)
+		Say("Audio pm660l_l3 (2.95V switch_vdd) ACKed");
+	else
+		Say("Audio pm660l_l3 (2.95V) FAILED r=%d", rSw);
+	return (r != KErrNone) ? r : rSw;
 	}
 
 TInt AthenaRpm_AudioPowerVote()

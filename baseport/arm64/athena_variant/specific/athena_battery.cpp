@@ -330,12 +330,16 @@ extern "C" int AthenaSpmi_ReadByte(unsigned aSid, unsigned aAddr)
 	return SpmiRoRead(aSid, aAddr);
 	}
 
-// Surgical runtime PMIC GPIO write helper, strictly allowlisted to PM660L GPIO5 (0x02:0xc400..0xc4ff,
-// AK4376 akm,ldo-gpio) and GPIO8 (0x02:0xc700..0xc7ff, hphlr-switch-vdd-gpios) — volatile registers
-// reset on reboot, never touches charging/battery/NV.
+// Surgical runtime PMIC write helper, strictly allowlisted to:
+//   - PM660L GPIO5 (0x02:0xc400..0xc4ff, AK4376 akm,ldo-gpio)
+//   - PM660L GPIO8 (0x02:0xc700..0xc7ff, hphlr-switch-vdd-gpios)
+//   - PM660L analog codec MBHC (0x03:0xf000..0xf1ff, 3.5mm jack detect)
+// All volatile registers reset on reboot; never touches charging/battery/NV.
 extern "C" int AthenaSpmi_WriteByte(unsigned aSid, unsigned aAddr, unsigned aVal)
 	{
-	if (aSid != 2 || !((aAddr >= 0xc400u && aAddr <= 0xc4ffu) || (aAddr >= 0xc700u && aAddr <= 0xc7ffu)))
+	TBool ok = (aSid == 2 && ((aAddr >= 0xc400u && aAddr <= 0xc4ffu) || (aAddr >= 0xc700u && aAddr <= 0xc7ffu)))
+		|| (aSid == 3 && (aAddr >= 0xf000u && aAddr <= 0xf1ffu));
+	if (!ok)
 		return KErrAccessDenied;
 	if (!ArbReady && SpmiRoInit() < 0)
 		return KErrNotReady;

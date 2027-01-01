@@ -542,16 +542,16 @@ namespace
 		AthenaGpioSetCtl(24, (3u << 2) | (3u << 6));
 		AthenaGpioSetCtl(25, (3u << 2) | (3u << 6));
 		AthenaGpioSetCtl(26, (4u << 2) | (3u << 6));
-		AthenaGpioWriteOut(77, 0);
-		// Enable PM660L GPIO8 (0x02:0xc700, hphlr-switch-vdd-gpios active-LOW per sdm660-bbry-athena.dtsi:819).
+		AthenaGpioWriteOut(77, 0);	// hph_lr_swap_idle (0) = HPH_AKM (AK4376@10) per sdm660-internal.c:949 + sdm660-bbry-athena.dtsi:623
+		// Enable PM660L GPIO8 (0x02:0xc700, hph_switch_vdd_gpio): raw output HIGH (1) per sdm660-common.c:3483.
 		{
 		int g8w1 = AthenaSpmi_WriteByte(2, 0xc741, 0x00);
 		int g8w2 = AthenaSpmi_WriteByte(2, 0xc742, 0x05);
 		int g8w3 = AthenaSpmi_WriteByte(2, 0xc745, 0x00);
-		int g8w4 = AthenaSpmi_WriteByte(2, 0xc744, 0x00);	// active-LOW (output 0)
+		int g8w4 = AthenaSpmi_WriteByte(2, 0xc744, 0x80);	// LV_MV output HIGH (bit 7 = 1)
 		int g8w5 = AthenaSpmi_WriteByte(2, 0xc740, 0x01);	// DIGITAL_OUTPUT
 		int g8w6 = AthenaSpmi_WriteByte(2, 0xc746, 0x80);	// ENABLE
-		Kern::Printf("[audio] SEC_MI2S gpio24..26=%03x/%03x/%03x hph_sw77=0 pm660l_g8 wr=%d/%d/%d/%d/%d/%d",
+		Kern::Printf("[audio] SEC_MI2S gpio24..26=%03x/%03x/%03x hph_sw77=0(AKM) pm660l_g8(hi) wr=%d/%d/%d/%d/%d/%d",
 			AthenaGpioGetCtl(24), AthenaGpioGetCtl(25), AthenaGpioGetCtl(26),
 			g8w1, g8w2, g8w3, g8w4, g8w5, g8w6);
 		}
@@ -692,10 +692,17 @@ namespace
 		Kern::Printf("[audio] TFA9892@34 vol=%d mute=%d -> r6=%02x0f wr=%d", aVol, (int)aMute, (unsigned)volByte, wr);
 		}
 
-	static void Ak4376Write(unsigned char aReg, unsigned char aVal)
+	static TInt Ak4376Write(unsigned char aReg, unsigned char aVal)
 		{
 		unsigned char buf[2] = { aReg, aVal };
-		AthenaQupWrite(0x0c1b6000u, 0x10, buf, 2);
+		return AthenaQupWrite(0x0c1b6000u, 0x10, buf, 2);
+		}
+
+	static int Ak4376Read(unsigned char aReg)
+		{
+		unsigned char reg = aReg, val = 0;
+		TInt r = AthenaQupWriteRead(0x0c1b6000u, 0x10, &reg, 1, &val, 1);
+		return (r == KErrNone) ? (int)val : -1;
 		}
 
 	static void Ak4376SetPower(TBool aOn)
@@ -706,34 +713,47 @@ namespace
 			return;
 		NKern::ThreadEnterCS();
 		Kern::MutexWait(*gAudioI2cLock);
+		TInt errs = 0;
 		if (aOn)
 			{
-			// Exact sequence from KEY2 sound/soc/codecs/akm/ak4376.c akm4376_set_hp(HP_ON)
-			Ak4376Write(0x0d, 0x73);	// HP_VOLUME_CONTROL
-			Ak4376Write(0x07, 0x21);	// DAC_MONO_MIXING: stereo
-			Ak4376Write(0x15, 0x21);	// AUDIO_IF_FORMAT: I2S 16-bit
-			Ak4376Write(0x00, 0x01);	// PMPLL=1
-			Ak4376Write(0x01, 0x01);	// PMCP1=1
+			// Exact sequence from KEY2 sound/soc/codecs/akm/ak4376.c ak4376_hw_params_set(48kHz, 32fs=1.536MHz) + akm4376_set_hp(HP_ON)
+			if (Ak4376Write(0x05, 0x0a)) ++errs;	// CLOCK_MODE_SELECT: FS=48kHz (0x0A), CM=0 (256fs)
+			if (Ak4376Write(0x0f, 0x00)) ++errs;	// PLL_REF_CLK_DIVIDER1: PLD=1-1=0
+			if (Ak4376Write(0x10, 0x00)) ++errs;	// PLL_REF_CLK_DIVIDER2
+			if (Ak4376Write(0x11, 0x00)) ++errs;	// PLL_FB_CLK_DIVIDER1: PLM=80-1=79 (0x4F) -> 122.88 MHz
+			if (Ak4376Write(0x12, 0x4f)) ++errs;	// PLL_FB_CLK_DIVIDER2
+			if (Ak4376Write(0x13, 0x01)) ++errs;	// SRC_CLK_SOURCE: DIV=0, SRCCKS=1 (PLL)
+			if (Ak4376Write(0x0e, 0x01)) ++errs;	// PLL_CLK_SOURCE_SELECT: PLS=1 (BICK)
+			if (Ak4376Write(0x14, 0x09)) ++errs;	// DAC_CLK_DIVIDER: MDIV=10-1=9 -> 12.288 MHz (256fs)
+			if (Ak4376Write(0x0a, 0x00)) ++errs;	// JITTER_CLEANER_SETTING3: SRC bypass
+			if (Ak4376Write(0x0d, 0x73)) ++errs;	// HP_VOLUME_CONTROL
+			if (Ak4376Write(0x07, 0x21)) ++errs;	// DAC_MONO_MIXING: stereo
+			if (Ak4376Write(0x15, 0x21)) ++errs;	// AUDIO_IF_FORMAT: I2S 16-bit (>=32fs)
+			if (Ak4376Write(0x00, 0x01)) ++errs;	// PMPLL=1
+			if (Ak4376Write(0x01, 0x01)) ++errs;	// PMCP1=1
 			NKern::Sleep(Max(1, NKern::TimerTicks(7)));
-			Ak4376Write(0x01, 0x31);	// PMLDO1P/N=1
+			if (Ak4376Write(0x01, 0x31)) ++errs;	// PMLDO1P/N=1
 			NKern::Sleep(Max(1, NKern::TimerTicks(1)));
-			Ak4376Write(0x02, 0x01);	// PMDA=1
-			Ak4376Write(0x01, 0x33);	// PMCP2=1
+			if (Ak4376Write(0x02, 0x01)) ++errs;	// PMDA=1
+			if (Ak4376Write(0x01, 0x33)) ++errs;	// PMCP2=1
 			NKern::Sleep(Max(1, NKern::TimerTicks(5)));
-			Ak4376Write(0x03, 0x53);	// HPL/HPR amp ON
+			if (Ak4376Write(0x03, 0x53)) ++errs;	// HPL/HPR amp ON
 			}
 		else
 			{
 			// Exact sequence from akm4376_set_hp(HP_OFF)
-			Ak4376Write(0x03, 0x00);
-			Ak4376Write(0x01, 0x31);
-			Ak4376Write(0x02, 0x00);
-			Ak4376Write(0x01, 0x00);
-			Ak4376Write(0x00, 0x00);
+			if (Ak4376Write(0x03, 0x00)) ++errs;
+			if (Ak4376Write(0x01, 0x31)) ++errs;
+			if (Ak4376Write(0x02, 0x00)) ++errs;
+			if (Ak4376Write(0x01, 0x00)) ++errs;
+			if (Ak4376Write(0x00, 0x00)) ++errs;
 			}
+		int r0 = Ak4376Read(0x00), r1 = Ak4376Read(0x01), r2 = Ak4376Read(0x02), r3 = Ak4376Read(0x03);
+		int r5 = Ak4376Read(0x05), r12 = Ak4376Read(0x12), r13 = Ak4376Read(0x13), r15 = Ak4376Read(0x15);
 		Kern::MutexSignal(*gAudioI2cLock);
 		NKern::ThreadLeaveCS();
-		Kern::Printf("[audio] AK4376@10 %s", aOn ? "ON" : "OFF");
+		Kern::Printf("[audio] AK4376@10 %s errs=%d rb=%02x/%02x/%02x/%02x clk=%02x/%02x/%02x if=%02x",
+			aOn ? "ON" : "OFF", errs, r0, r1, r2, r3, r5, r12, r13, r15);
 		}
 
 	static void Ak4376SetVolume(TInt aVol, TBool aMute)
@@ -755,14 +775,91 @@ namespace
 		Kern::Printf("[audio] AK4376@10 vol=%d mute=%d -> 0x0b/0x0c=0x%02x", aVol, (int)aMute, (unsigned)v);
 		}
 
+	static TBool gHpOn = EFalse;
+	static TBool gJackReady = EFalse;
+	static TInt gJackStable = 0;
+	static TInt gJackCand = -1;
+	static TUint32 gJackTick = 0;
+	static TInt gJackLastRaw = -1;
+
+	static TInt AthenaJack_Poll()
+		{
+		const unsigned KSid = 3;
+		if (!gJackReady)
+			{
+			int v46 = AthenaSpmi_ReadByte(KSid, 0xf046);
+			int v4a = AthenaSpmi_ReadByte(KSid, 0xf04a);
+			int v59pre = AthenaSpmi_ReadByte(KSid, 0xf159);
+			if (v46 < 0 || v4a < 0)
+				return 0;
+			// Enable PM660L MBHC plug detector (same registers as bonito_variant/specific/a64_jack.cpp:369-394).
+			if (!(v46 & 0x80))
+				AthenaSpmi_WriteByte(KSid, 0xf046, (unsigned)(v46 | 0x80));
+			AthenaSpmi_WriteByte(KSid, 0xf147, 0xb4);	// L detector, insertion, auto clamp, MBHC bias
+			AthenaSpmi_WriteByte(KSid, 0xf150, 0xf9);	// HPHL and GND normally open
+			AthenaSpmi_WriteByte(KSid, 0xf152, 0x98);	// 256 ms insertion / 16 ms button HW debounce
+			AthenaSpmi_WriteByte(KSid, 0xf04a, (unsigned)(v4a | 0x08));	// MBHC clock enable
+			int v51 = AthenaSpmi_ReadByte(KSid, 0xf151);
+			if (v51 >= 0)
+				AthenaSpmi_WriteByte(KSid, 0xf151, (unsigned)((v51 & ~0xf0) | 0x80));	// FSM on
+			gJackReady = ETrue;
+			gJackTick = NKern::TickCount();
+			Kern::Printf("[audio] jack MBHC init: f046=%02x f04a=%02x f159pre=%02x f151=%02x",
+				v46, v4a, v59pre >= 0 ? v59pre : 0xff, v51 >= 0 ? v51 : 0xff);
+			return gJackStable;
+			}
+		TUint32 now = NKern::TickCount();
+		if (gJackCand >= 0 && (now - gJackTick) < (TUint32)Max(1, NKern::TimerTicks(250)))
+			return gJackStable;
+		int elect = AthenaSpmi_ReadByte(KSid, 0xf159);
+		if (elect < 0)
+			return gJackStable;
+		// SWCH_LEVEL_REMOVE (bit 4): 0 = headphones plugged in, 1 = removed (a64_jack.cpp:436)
+		TInt raw = !(elect & 0x10) ? 1 : 0;
+		if (elect != gJackLastRaw)
+			{
+			gJackLastRaw = elect;
+			Kern::Printf("[audio] jack f159=0x%02x -> plugged=%d (stable=%d)", elect, raw, gJackStable);
+			}
+		if (gJackCand == raw && raw != gJackStable)
+			{
+			gJackStable = raw;
+			Kern::Printf("[audio] jack stable=%d (f159=0x%02x)", gJackStable, elect);
+			}
+		gJackCand = raw;
+		gJackTick = now;
+		return gJackStable;
+		}
+
 	static TInt AudioControl(TUint32 aOp, TUint32 aArg)
 		{
 		++gAudioOps;
+		if (aOp == 8)
+			return AthenaJack_Poll();
+		if (aOp == 9)
+			{
+			ProbeKey2Audio();
+			gHpOn = (aArg != 0);
+			if (gHpOn)
+				{
+				TfaSetPower(EFalse);
+				Ak4376SetPower(ETrue);
+				Ak4376SetVolume(gAudioVol, gAudioMute);
+				}
+			else
+				{
+				Ak4376SetPower(EFalse);
+				}
+			Kern::Printf("[audio] op=9 arg=%u (hp=%d vol=%d mute=%d)", (unsigned)aArg, (int)gHpOn, gAudioVol, (int)gAudioMute);
+			return KErrNone;
+			}
 		if (aOp == 1)
 			{
 			ProbeKey2Audio();
 			gAudioRoute = (TInt)aArg;
-			if (gAudioRoute == 2)
+			if (gAudioRoute == 3)
+				TfaSetPower(EFalse);	// audiod: both speaker amps off before op=9 headphone path
+			else if (gAudioRoute == 2)
 				{
 				TfaSetPower(EFalse);
 				Ak4376SetPower(ETrue);
@@ -779,6 +876,7 @@ namespace
 			{
 			TfaSetPower(EFalse);
 			Ak4376SetPower(EFalse);
+			gHpOn = EFalse;
 			}
 		switch (aOp)
 			{
@@ -788,7 +886,9 @@ namespace
 			gAudioRoute = (TInt)aArg;
 			if (gAudioRun)
 				{
-				if (gAudioRoute == 2)
+				if (gAudioRoute == 3)
+					TfaSetPower(EFalse);
+				else if (gAudioRoute == 2)
 					{ TfaSetPower(EFalse); Ak4376SetPower(ETrue); Ak4376SetVolume(gAudioVol, gAudioMute); }
 				else
 					{ Ak4376SetPower(EFalse); TfaSetPower(ETrue); TfaSetVolume(gAudioVol, gAudioMute); }
@@ -797,12 +897,12 @@ namespace
 		case 4:
 			gAudioVol = (TInt)aArg;
 			if (gAudioRun)
-				{ if (gAudioRoute == 2) Ak4376SetVolume(gAudioVol, gAudioMute); else TfaSetVolume(gAudioVol, gAudioMute); }
+				{ if (gHpOn || gAudioRoute == 2) Ak4376SetVolume(gAudioVol, gAudioMute); else TfaSetVolume(gAudioVol, gAudioMute); }
 			break;
 		case 5:
 			gAudioMute = (aArg != 0);
 			if (gAudioRun)
-				{ if (gAudioRoute == 2) Ak4376SetVolume(gAudioVol, gAudioMute); else TfaSetVolume(gAudioVol, gAudioMute); }
+				{ if (gHpOn || gAudioRoute == 2) Ak4376SetVolume(gAudioVol, gAudioMute); else TfaSetVolume(gAudioVol, gAudioMute); }
 			break;
 		default: break;
 			}
