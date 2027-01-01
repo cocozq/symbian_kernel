@@ -2954,6 +2954,13 @@ namespace IpaV26
 			Kern::Printf("[ipa26] *** RX INIT_COMPLETE resp res=%u err=%u ***",
 				(r && rn >= 4) ? Rd16(r) : 0xffff, (r && rn >= 4) ? Rd16(r + 2) : 0xffff);
 			}
+		else if (aM.iTy == KQmiResponse && aM.iId == 0x24)
+			{
+			TInt rn = 0;
+			const TUint8* r = QmiTlv(aM, 0x02, rn);
+			Kern::Printf("[ipa26] *** RX FILTER_INSTALLED_NOTIF (0x24) resp res=%u err=%u ***",
+				(r && rn >= 4) ? Rd16(r) : 0xffff, (r && rn >= 4) ? Rd16(r + 2) : 0xffff);
+			}
 		else if (aM.iTy == KQmiRequest)
 			{
 			if (aM.iId == 0x35 || aM.iId == 0x20 || aM.iId == 0x23 || aM.iId == 0x27)
@@ -2961,6 +2968,11 @@ namespace IpaV26
 				// Single-threaded bring-up supervisor: keep large QMI reply buffers static to avoid stack pressure.
 				static TUint8 sBuf[384];
 				static TUint8 sHlist[1 + 32 * 8];
+				static TUint8 sNbuf[320];
+				static TUint8 sIlist[1 + 32 * 8];
+				static TUint32 sNotifHdl[32];
+				static TUint32 sNotifIdx[32];
+				TUint8 notifCnt = 0;
 				TUint8 ok4[4] = { 0, 0, 0, 0 };
 				SQmiB b;
 				b.Init(KQmiResponse, aM.iTxn, aM.iId, sBuf, sizeof(sBuf));
@@ -2982,17 +2994,22 @@ namespace IpaV26
 						if (cnt > 0 && cnt <= 32 && stride >= 8 && rem == 0)
 							{
 							sHlist[0] = cnt;
+							TUint32 v4Idx = 0, v6Idx = 0;
 							for (TUint8 i = 0; i < cnt; ++i)
 								{
 								const TUint8* entry = fl + 1 + (TInt)i * stride;
 								TUint32 specId = Rd32(entry);
+								TUint32 ipType = Rd32(entry + 4);
 								TUint32 hdl = 0x69u + i;	// UL_FILTER_RULE_HANDLE_START + i
 								Wr32(sHlist + 1 + (TInt)i * 8, specId);
 								Wr32(sHlist + 1 + (TInt)i * 8 + 4, hdl);
+								sNotifHdl[i] = hdl;
+								sNotifIdx[i] = (ipType == 1) ? v6Idx++ : v4Idx++;
 								if (i < 4)
-									Kern::Printf("[ipa26]   rule[%u] specId=%u -> hdl=0x%x",
-										(unsigned)i, (unsigned)specId, (unsigned)hdl);
+									Kern::Printf("[ipa26]   rule[%u] specId=%u ip=%u -> hdl=0x%x idx=%u",
+										(unsigned)i, (unsigned)specId, (unsigned)ipType, (unsigned)hdl, (unsigned)sNotifIdx[i]);
 								}
+							notifCnt = cnt;
 							b.Tlv(0x10, sHlist, 1 + (TInt)cnt * 8);
 							Kern::Printf("[ipa26] 0x23 reply TLV 0x10 cnt=%u (handles 0x69..0x%x)", (unsigned)cnt, (unsigned)(0x69u + cnt - 1));
 							}
@@ -3006,6 +3023,24 @@ namespace IpaV26
 						(unsigned)aSrcNode, (unsigned)aSrcPort, (pv && pn >= 4) ? (unsigned)Rd32(pv) : 0u, pn);
 					}
 				aSend(KQrtrTypeData, KPortIpa, aSrcNode, aSrcPort, sBuf, b.Finish());
+				if (aM.iId == 0x23 && notifCnt > 0 && gModemUp)
+					{
+					TUint8 st2[2] = { 0, 0 };
+					sIlist[0] = notifCnt;
+					for (TUint8 i = 0; i < notifCnt; ++i)
+						{
+						Wr32(sIlist + 1 + (TInt)i * 8, sNotifHdl[i]);
+						Wr32(sIlist + 1 + (TInt)i * 8 + 4, sNotifIdx[i]);
+						}
+					SQmiB nb;
+					nb.Init(KQmiRequest, ++gTxn, 0x24, sNbuf, sizeof(sNbuf));
+					nb.U32(0x01, KWanProdEp)
+					  .Tlv(0x02, st2, 2)
+					  .Tlv(0x03, sIlist, 1 + (TInt)notifCnt * 8);
+					Kern::Printf("[ipa26] TX FILTER_INSTALLED_NOTIF (0x24) -> %u:%u ep=%u cnt=%u",
+						(unsigned)gModemNode, (unsigned)gModemPort, (unsigned)KWanProdEp, (unsigned)notifCnt);
+					aSend(KQrtrTypeData, KPortIpa, gModemNode, gModemPort, sNbuf, nb.Finish());
+					}
 				if (aM.iId == 0x35) { gModemReadyInd = ETrue; Kern::Printf("[ipa26] RX DRIVER_INIT_COMPLETE (0x35) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
 				if (aM.iId == 0x20) { gIndReg = ETrue; gIndNode = aSrcNode; gIndPort = aSrcPort; Kern::Printf("[ipa26] RX INDICATION_REGISTER (0x20) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
 				if (aM.iId == 0x23) { Kern::Printf("[ipa26] RX INSTALL_FILTER_RULE (0x23) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
