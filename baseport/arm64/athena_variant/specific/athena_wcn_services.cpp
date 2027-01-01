@@ -2459,7 +2459,7 @@ namespace IpaV26
 	TBool gBamUp = EFalse;
 	TBool gDataReady = EFalse;
 	TBool gModemUp = EFalse, gInitDriverAck = EFalse, gModemReadyInd = EFalse, gIndReg = EFalse, gCompleteSent = EFalse;
-	TUint32 gModemNode = 0, gModemPort = 0;
+	TUint32 gModemNode = 0, gModemPort = 0, gIndNode = 0, gIndPort = 0;
 	TUint16 gTxn = 0;
 	DPlatChunkHw* gChunk = NULL;
 	DPlatChunkHw* gBamChunk = NULL;
@@ -2920,14 +2920,19 @@ namespace IpaV26
 
 	void MaybeSendComplete(TWcnQrtrSendFn aSend)
 		{
-		if (!gCompleteSent && gInitDriverAck && gModemReadyInd && gIndReg && aSend && gModemUp)
+		// KEY2 ipa_qmi_service.c:123 & 884: QMI_IPA_MASTER_DRIVER_INIT_COMPLETE_IND_V01 (0x22)
+		// is an INDICATION (type=4) carrying TLV 0x02 {0,0,0,0}, sent to curr_conn (gIndNode:gIndPort,
+		// the modem client that sent INDICATION_REGISTER_REQ 0x20), NOT gModemPort (0x31:2 server).
+		if (!gCompleteSent && gInitDriverAck && gIndReg && gIndPort && aSend && gModemUp)
 			{
 			gCompleteSent = ETrue;
-			TUint8 buf[32];
+			TUint8 buf[32], ok4[4] = { 0, 0, 0, 0 };
 			SQmiB b;
-			b.Init(KQmiRequest, ++gTxn, 0x22, buf, sizeof(buf));
-			Kern::Printf("[ipa26] *** TX INIT_COMPLETE (0x22) -> %u:%u ***", (unsigned)gModemNode, (unsigned)gModemPort);
-			aSend(KQrtrTypeData, KPortIpa, gModemNode, gModemPort, buf, b.Finish());
+			b.Init(KQmiIndication, ++gTxn, 0x22, buf, sizeof(buf));
+			b.Tlv(0x02, ok4, 4);
+			Kern::Printf("[ipa26] *** TX MASTER_DRIVER_INIT_COMPLETE_IND (0x22, ty=4) -> %u:%u ***",
+				(unsigned)gIndNode, (unsigned)gIndPort);
+			aSend(KQrtrTypeData, KPortIpa, gIndNode, gIndPort, buf, b.Finish());
 			}
 		}
 
@@ -2958,10 +2963,10 @@ namespace IpaV26
 				b.Init(KQmiResponse, aM.iTxn, aM.iId, buf, sizeof(buf));
 				b.Tlv(0x02, ok4, 4);
 				aSend(KQrtrTypeData, KPortIpa, aSrcNode, aSrcPort, buf, b.Finish());
-				if (aM.iId == 0x35) { gModemReadyInd = ETrue; Kern::Printf("[ipa26] RX DRIVER_INIT_COMPLETE (0x35) -> OK"); }
-				if (aM.iId == 0x20) { gIndReg = ETrue; Kern::Printf("[ipa26] RX INDICATION_REGISTER (0x20) -> OK"); }
-				if (aM.iId == 0x23) { Kern::Printf("[ipa26] RX CONFIG_REQ (0x23) -> OK"); }
-				if (aM.iId == 0x27) { Kern::Printf("[ipa26] RX INSTALL_FILTER_RULE (0x27) -> OK"); }
+				if (aM.iId == 0x35) { gModemReadyInd = ETrue; Kern::Printf("[ipa26] RX DRIVER_INIT_COMPLETE (0x35) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
+				if (aM.iId == 0x20) { gIndReg = ETrue; gIndNode = aSrcNode; gIndPort = aSrcPort; Kern::Printf("[ipa26] RX INDICATION_REGISTER (0x20) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
+				if (aM.iId == 0x23) { Kern::Printf("[ipa26] RX CONFIG_REQ (0x23) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
+				if (aM.iId == 0x27) { Kern::Printf("[ipa26] RX INSTALL_FILTER_RULE (0x27) from %u:%u -> OK", (unsigned)aSrcNode, (unsigned)aSrcPort); }
 				MaybeSendComplete(aSend);
 				}
 			else

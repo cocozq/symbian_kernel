@@ -323,3 +323,9 @@ void A64StartBuses()
 	AthenaSd_StartAsync();
 	AthenaWcn_StartAsync();
 	}
+
+// Strictly read-only observer byte read for side keys (VolUp/VolDown) -- zero SPMI writes.
+extern "C" int AthenaSpmi_ReadByte(unsigned aSid, unsigned aAddr)
+	{
+	return SpmiRoRead(aSid, aAddr);
+	}

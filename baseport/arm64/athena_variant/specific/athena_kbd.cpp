@@ -20,6 +20,7 @@
 #include "athena_qup.h"
 #include "a64_device.h"
 
+extern "C" int AthenaSpmi_ReadByte(unsigned aSid, unsigned aAddr);
 extern "C" void A64_P4Status(int aSlot, const char* aText, unsigned aColor);
 
 namespace
@@ -232,8 +233,39 @@ namespace
 		return n;
 		}
 
+	void PollSideKeys()
+		{
+		// KEY2 side volume keys (matching bonito a64_keys.cpp, strictly read-only SPMI observer):
+		//   VolDown: PM660 PON RT_STS (sid=0, 0x0810) bit 1, active-HIGH
+		//   VolUp:   PM660L GPIO7 RT_STS (sid=2, 0xc610) bit 0, active-LOW
+		static TBool sVolDown = EFalse, sVolUp = EFalse;
+		int pon = AthenaSpmi_ReadByte(0, 0x0810);
+		int g7 = AthenaSpmi_ReadByte(2, 0xc610);
+		if (pon >= 0)
+			{
+			TBool dn = (pon & (1 << 1)) != 0;
+			if (dn != sVolDown)
+				{
+				sVolDown = dn;
+				PostKey(dn ? TRawEvent::EKeyDown : TRawEvent::EKeyUp, EStdKeyDecVolume);
+				Kern::Printf("[keys] VolDown %s (pon=0x%02x)", dn ? "DOWN" : "UP", (unsigned)pon);
+				}
+			}
+		if (g7 >= 0)
+			{
+			TBool up = (g7 & 1) == 0;
+			if (up != sVolUp)
+				{
+				sVolUp = up;
+				PostKey(up ? TRawEvent::EKeyDown : TRawEvent::EKeyUp, EStdKeyIncVolume);
+				Kern::Printf("[keys] VolUp %s (g7=0x%02x)", up ? "DOWN" : "UP", (unsigned)g7);
+				}
+			}
+		}
+
 	void KbShowLive(TInt aIntSta)
 		{
+		PollSideKeys();
 		KbLastIntSta = aIntSta;
 		if (aIntSta != KbLastIntStaSeen || (++KbPollCount % 48u) == 1u)
 			{
