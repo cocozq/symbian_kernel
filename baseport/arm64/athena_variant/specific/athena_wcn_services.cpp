@@ -3353,13 +3353,8 @@ void HandleTelPdc(const SQmi& aM, TWcnQrtrSendFn aSend)
 			aSend(KQrtrTypeData, KPortPdc, gPdc.iNode, gPdc.iPort, buf, b.Finish());
 			if (gNas.iUp)
 				{
-				TUint8 modeBits[2] = { 0x1f, 0x00 };	// neohw nas.rs: CDMA/EVDO/GSM/UMTS/LTE
-				TUint8 zero = 0;
-				SQmiB nb;
-				nb.Init(KQmiRequest, ++gNas.iTxn, 0x33, buf, sizeof(buf));
-				nb.Tlv(0x11, modeBits, 2).U32(0x18, 2).U8(0x17, zero);
-				Kern::Printf("[tel-nas] sending SET_SYS_SEL (mode=0x1f, CS+PS, non-persistent)");
-				aSend(KQrtrTypeData, KPortNas, gNas.iNode, gNas.iPort, buf, nb.Finish());
+				// Let modem NV / MODEMD own SET_SYS_SEL (forcing mode=0x1f interrupted LTE attach and caused reg=2).
+				TelSendReq(aSend, KPortNas, gNas, 0x34);
 				}
 			}
 		}
@@ -3622,8 +3617,7 @@ void WcnServices_Tick(TWcnQrtrSendFn aSend, TWcnQrtrTryFn aTry)
 				{
 				TelSendReq(aSend, KPortDms, gDms, 0x2d);
 				TelSendReq(aSend, KPortNas, gNas, 0x34);
-				Kern::Printf("[tel-nas] sending PERFORM_NETWORK_SCAN (0x21)");
-				TelSendReq(aSend, KPortNas, gNas, 0x21);
+				// Do NOT fire PERFORM_NETWORK_SCAN (0x21) unconditionally: it drops active LTE registration into reg=2.
 				}
 			}
 		}
