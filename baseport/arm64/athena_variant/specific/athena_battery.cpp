@@ -324,8 +324,51 @@ void A64StartBuses()
 	AthenaWcn_StartAsync();
 	}
 
-// Strictly read-only observer byte read for side keys (VolUp/VolDown) -- zero SPMI writes.
+// Strictly read-only observer byte read for side keys (VolUp/VolDown/Power).
 extern "C" int AthenaSpmi_ReadByte(unsigned aSid, unsigned aAddr)
 	{
 	return SpmiRoRead(aSid, aAddr);
+	}
+
+// Surgical runtime PMIC GPIO write helper, strictly allowlisted to PM660L GPIO5 (0x02:0xc400..0xc4ff,
+// AK4376 akm,ldo-gpio) — volatile RAM/GPIO register reset on reboot, never touches charging/battery/NV.
+extern "C" int AthenaSpmi_WriteByte(unsigned aSid, unsigned aAddr, unsigned aVal)
+	{
+	if (aSid != 2 || aAddr < 0xc400u || aAddr > 0xc4ffu)
+		return KErrAccessDenied;
+	if (!ArbReady && SpmiRoInit() < 0)
+		return KErrNotReady;
+	TInt apid = ApidOf[(aSid << 8) | ((aAddr >> 8) & 0xff)];
+	if (apid < 0 || apid >= KMaxApid)
+		return KErrNotFound;
+	const TUint32 KArbChnls = 0x08400000u;	// sdm660.dtsi spmi@800f000 reg "chnls"
+	TUint32 chOff = (ArbKind == 5) ? (0x1000u * (unsigned)apid) : (0x8000u * (unsigned)apid);
+	TUint32 phys = KArbChnls + chOff;
+	TUint32 pagePhys = phys & ~0xfffu;
+	DPlatChunkHw* c = NULL;
+	NKern::ThreadEnterCS();
+	TInt r = DPlatChunkHw::New(c, pagePhys, 0x1000, EMapAttrSupRw | EMapAttrFullyBlocking);
+	NKern::ThreadLeaveCS();
+	if (r != KErrNone || !c)
+		return r == KErrNone ? KErrNoMemory : r;
+	volatile TUint32* ch = (volatile TUint32*)(c->LinearAddress() + (phys & 0xfffu));
+	NKern::FMWait(&SpmiLock);
+	ch[0x10 / 4] = aVal & 0xffu;						// PMIC_ARB_WDATA0
+	Dmb();
+	ch[0x00 / 4] = (0u << 27) | ((aAddr & 0xffu) << 4);	// EXT_WRITEL opcode 0, 1 byte (bc-1 = 0)
+	Dmb();
+	int ret = KErrTimedOut;
+	for (TInt i = 0; i < 200000; ++i)
+		{
+		TUint32 st = ch[0x08 / 4];
+		if (st & 0x0eu)
+			{ ret = KErrGeneral; LastByteSt = (int)st; break; }
+		if (st & 1u)
+			{ ret = KErrNone; LastByteSt = (int)st; break; }
+		}
+	NKern::FMSignal(&SpmiLock);
+	NKern::ThreadEnterCS();
+	c->Close(NULL);
+	NKern::ThreadLeaveCS();
+	return ret;
 	}

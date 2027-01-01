@@ -35,6 +35,8 @@ void WcnAdsp_GetState(TUint32 aOut[4]);						// athena_wcn_bringup.cpp: T3b ADSP
 TInt WcnAdsp_ChanSend(TInt aChan, const TUint8* aData, TInt aLen);
 TInt WcnAdsp_ChanRecv(TInt aChan, TUint8* aBuf, TInt aMaxLen);
 TInt AthenaRpm_AudioPowerVote();								// athena_rpm.cpp: pm660_l13 1.8V for TFA98xx/AK4376
+extern "C" int AthenaSpmi_ReadByte(unsigned aSid, unsigned aAddr);	// athena_battery.cpp
+extern "C" int AthenaSpmi_WriteByte(unsigned aSid, unsigned aAddr, unsigned aVal);	// athena_battery.cpp (PM660L GPIO5 only)
 
 namespace
 	{
@@ -516,6 +518,19 @@ namespace
 		NKern::Sleep(Max(1, NKern::TimerTicks(2)));
 		AthenaGpioWriteOut(48, 0);
 		// AK4376 dac-gpio (gpio27) PDN release: drive HIGH.
+		// Also enable PM660L GPIO5 (0x02:0xc400, akm,ldo-gpio) per sdm660-bbry-athena.dtsi:475,786.
+		{
+		int t = AthenaSpmi_ReadByte(2, 0xc404), st = AthenaSpmi_ReadByte(2, 0xc405);
+		int pre40 = AthenaSpmi_ReadByte(2, 0xc440), pre46 = AthenaSpmi_ReadByte(2, 0xc446);
+		int w1 = AthenaSpmi_WriteByte(2, 0xc441, 0x00);	// DIG_VIN_CTL = VIN1
+		int w2 = AthenaSpmi_WriteByte(2, 0xc442, 0x05);	// DIG_PULL_CTL = NO_PULL
+		int w3 = AthenaSpmi_WriteByte(2, 0xc440, 0x11);	// MODE_CTL = OUTPUT (1<<4) | HIGH (1)
+		int w4 = AthenaSpmi_WriteByte(2, 0xc446, 0x80);	// EN_CTL = ENABLE
+		int post40 = AthenaSpmi_ReadByte(2, 0xc440), post46 = AthenaSpmi_ReadByte(2, 0xc446);
+		int st1 = AthenaSpmi_ReadByte(2, 0xc408);
+		Kern::Printf("[audio] AK4376 PM660L GPIO5 type=%02x/%02x pre=%02x/%02x wr=%d/%d/%d/%d post=%02x/%02x st1=%02x",
+			t, st, pre40, pre46, w1, w2, w3, w4, post40, post46, st1);
+		}
 		AthenaGpioWriteOut(27, 1);
 		NKern::Sleep(Max(1, NKern::TimerTicks(10)));
 		// Fast 7-bit scan of i2c_6 (0x08..0x77) to confirm every powered slave address.
