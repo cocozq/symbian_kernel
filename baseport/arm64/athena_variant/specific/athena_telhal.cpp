@@ -633,6 +633,26 @@ namespace
 			Kern::Printf("[audio] TFA9892@34 OFF wr=%d (reg09=0x%02x%02x)", wr, r9[1], r9[2]);
 		}
 
+	static void TfaSetVolume(TInt aVol, TBool aMute)
+		{
+		if (!gAudioProbed)
+			return;
+		if (aVol < 0) aVol = 0;
+		if (aVol > 10) aVol = 10;
+		// TFA9892 AUDIO_CTR (0x06): bits [15:8] = VOL (0x00 = 0 dB max, ~0.5 dB/step down, 0xff = mute),
+		// keep bits [7:0] = 0x0f intact.
+		unsigned char volByte = (aMute || aVol == 0) ? 0xffu : (unsigned char)((10 - aVol) * 8);
+		if (A64Mutex_Init(gAudioI2cLock, gAudioI2cInit, _L("AudioI2c"), KMutexOrdGeneral0) != KErrNone)
+			return;
+		NKern::ThreadEnterCS();
+		Kern::MutexWait(*gAudioI2cLock);
+		unsigned char r6[3] = { 0x06, volByte, 0x0f };
+		int wr = AthenaQupWrite(0x0c1b6000u, 0x34, r6, 3);
+		Kern::MutexSignal(*gAudioI2cLock);
+		NKern::ThreadLeaveCS();
+		Kern::Printf("[audio] TFA9892@34 vol=%d mute=%d -> r6=%02x0f wr=%d", aVol, (int)aMute, (unsigned)volByte, wr);
+		}
+
 	static TInt AudioControl(TUint32 aOp, TUint32 aArg)
 		{
 		++gAudioOps;
@@ -640,6 +660,7 @@ namespace
 			{
 			ProbeKey2Audio();
 			TfaSetPower(ETrue);
+			TfaSetVolume(gAudioVol, gAudioMute);
 			}
 		else if (aOp == 2)
 			{
@@ -650,8 +671,8 @@ namespace
 		case 1: gAudioRun = ETrue; gAudioRoute = (TInt)aArg; break;
 		case 2: gAudioRun = EFalse; break;
 		case 3: gAudioRoute = (TInt)aArg; break;
-		case 4: gAudioVol = (TInt)aArg; break;
-		case 5: gAudioMute = (aArg != 0); break;
+		case 4: gAudioVol = (TInt)aArg; if (gAudioRun) TfaSetVolume(gAudioVol, gAudioMute); break;
+		case 5: gAudioMute = (aArg != 0); if (gAudioRun) TfaSetVolume(gAudioVol, gAudioMute); break;
 		default: break;
 			}
 		if (gAudioOps <= 16 || (aOp >= 1 && aOp <= 5))

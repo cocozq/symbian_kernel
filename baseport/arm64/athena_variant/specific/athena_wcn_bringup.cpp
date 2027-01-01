@@ -1256,7 +1256,7 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 			if (msgId == 0x0020)
 				{
 				// Temporarily hold WDS START_NETWORK until ps_logging_helper.c:1043 DPL assert is resolved,
-				// keeping SIM1 + UNICOM LTE online while bringing up TFA98xx@34 / AK4376@10 audio hardware.
+				// keeping SIM1 + UNICOM LTE + Wi-Fi + speaker audio + VolUp/VolDown online.
 				Kern::Printf("[hub-relay] paused WDS START_NETWORK (0x20) port=0x%x txn=%u -> err=14", (unsigned)srcPort, (unsigned)txn);
 				TUint8 resp[32 + 14];
 				TUint32 hdr[8] = { 1, KQrtrTypeData, dstNode, dstPort, 0, 14, KQrtrNode, srcPort };
