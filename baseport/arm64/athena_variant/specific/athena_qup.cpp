@@ -97,10 +97,12 @@ namespace
 		{2, 0x00100000}, {3, 0x00100000},					// SOUTH
 		{13, 0x00900000}, {14, 0x00900000}, {15, 0x00900000},	// NORTH
 		{22, 0x00500000}, {23, 0x00500000},					// CENTER (BLSP2 QUP2 / i2c_6)
+		{24, 0x00900000}, {25, 0x00900000}, {26, 0x00900000},	// NORTH (SEC_MI2S SCK/WS/SD0 for AK4376)
 		{27, 0x00900000},									// NORTH (AK4376 dac-gpio)
 		{42, 0x00100000}, {48, 0x00100000},					// SOUTH (48 = TFA98xx reset-gpio)
 		// NOTE: GPIO 53 is deliberately NOT in PinMaps (it is also the LCD panel reset oem,disp-rst-n-gpio).
-		{61, 0x00900000}, {67, 0x00900000}, {70, 0x00900000}	// NORTH (70 = touchpad power_2p8_en)
+		{61, 0x00900000}, {67, 0x00900000}, {70, 0x00900000},	// NORTH (70 = touchpad power_2p8_en)
+		{77, 0x00900000}									// NORTH (hph_lr_swap)
 	};
 	const int KPinMapCount = sizeof(PinMaps) / sizeof(PinMaps[0]);
 

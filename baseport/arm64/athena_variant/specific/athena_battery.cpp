@@ -331,10 +331,11 @@ extern "C" int AthenaSpmi_ReadByte(unsigned aSid, unsigned aAddr)
 	}
 
 // Surgical runtime PMIC GPIO write helper, strictly allowlisted to PM660L GPIO5 (0x02:0xc400..0xc4ff,
-// AK4376 akm,ldo-gpio) — volatile RAM/GPIO register reset on reboot, never touches charging/battery/NV.
+// AK4376 akm,ldo-gpio) and GPIO8 (0x02:0xc700..0xc7ff, hphlr-switch-vdd-gpios) — volatile registers
+// reset on reboot, never touches charging/battery/NV.
 extern "C" int AthenaSpmi_WriteByte(unsigned aSid, unsigned aAddr, unsigned aVal)
 	{
-	if (aSid != 2 || aAddr < 0xc400u || aAddr > 0xc4ffu)
+	if (aSid != 2 || !((aAddr >= 0xc400u && aAddr <= 0xc4ffu) || (aAddr >= 0xc700u && aAddr <= 0xc7ffu)))
 		return KErrAccessDenied;
 	if (!ArbReady && SpmiRoInit() < 0)
 		return KErrNotReady;

@@ -534,6 +534,27 @@ namespace
 		Kern::Printf("[audio] AK4376 PM660L GPIO5 type=%02x/%02x pre=%02x/%02x/%02x wr=%d/%d/%d/%d/%d/%d post=%02x/%02x/%02x st1=%02x",
 			t, st, pre40, pre44, pre46, w1, w2, w3, w4, w5, w6, post40, post44, post46, st1);
 		}
+		// SEC_MI2S TLMM pin mux for AK4376@10 headphone DAC (pinctrl-sdm660.c:1538-1542):
+		//   gpio24 (SEC_MI2S_SCK) func 3 drv 8mA = 0x0cc
+		//   gpio25 (SEC_MI2S_WS)  func 3 drv 8mA = 0x0cc
+		//   gpio26 (SEC_MI2S_SD0) func 4 drv 8mA = 0x0d0
+		//   gpio77 (hph_lr_swap)  func 0 output LOW
+		AthenaGpioSetCtl(24, (3u << 2) | (3u << 6));
+		AthenaGpioSetCtl(25, (3u << 2) | (3u << 6));
+		AthenaGpioSetCtl(26, (4u << 2) | (3u << 6));
+		AthenaGpioWriteOut(77, 0);
+		// Enable PM660L GPIO8 (0x02:0xc700, hphlr-switch-vdd-gpios active-LOW per sdm660-bbry-athena.dtsi:819).
+		{
+		int g8w1 = AthenaSpmi_WriteByte(2, 0xc741, 0x00);
+		int g8w2 = AthenaSpmi_WriteByte(2, 0xc742, 0x05);
+		int g8w3 = AthenaSpmi_WriteByte(2, 0xc745, 0x00);
+		int g8w4 = AthenaSpmi_WriteByte(2, 0xc744, 0x00);	// active-LOW (output 0)
+		int g8w5 = AthenaSpmi_WriteByte(2, 0xc740, 0x01);	// DIGITAL_OUTPUT
+		int g8w6 = AthenaSpmi_WriteByte(2, 0xc746, 0x80);	// ENABLE
+		Kern::Printf("[audio] SEC_MI2S gpio24..26=%03x/%03x/%03x hph_sw77=0 pm660l_g8 wr=%d/%d/%d/%d/%d/%d",
+			AthenaGpioGetCtl(24), AthenaGpioGetCtl(25), AthenaGpioGetCtl(26),
+			g8w1, g8w2, g8w3, g8w4, g8w5, g8w6);
+		}
 		AthenaGpioWriteOut(27, 1);
 		NKern::Sleep(Max(1, NKern::TimerTicks(10)));
 		// Fast 7-bit scan of i2c_6 (0x08..0x77) to confirm every powered slave address.
