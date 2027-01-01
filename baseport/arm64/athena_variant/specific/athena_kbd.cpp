@@ -235,14 +235,22 @@ namespace
 
 	void PollSideKeys()
 		{
-		// KEY2 side volume keys (matching bonito a64_keys.cpp, strictly read-only SPMI observer):
-		//   VolDown: PM660 PON RT_STS (sid=0, 0x0810) bit 1, active-HIGH
-		//   VolUp:   PM660L GPIO7 RT_STS (sid=2, 0xc610) bit 0, active-LOW
-		static TBool sVolDown = EFalse, sVolUp = EFalse;
+		// KEY2 side keys (matching bonito a64_keys.cpp, strictly read-only SPMI observer):
+		//   Power:   PM660 PON RT_STS (sid=0, 0x0810) bit 0, active-HIGH -> EStdKeyDevice0
+		//   VolDown: PM660 PON RT_STS (sid=0, 0x0810) bit 1, active-HIGH -> EStdKeyDecVolume
+		//   VolUp:   PM660L GPIO7 RT_STS (sid=2, 0xc610) bit 0, active-LOW -> EStdKeyIncVolume
+		static TBool sPower = EFalse, sVolDown = EFalse, sVolUp = EFalse;
 		int pon = AthenaSpmi_ReadByte(0, 0x0810);
 		int g7 = AthenaSpmi_ReadByte(2, 0xc610);
 		if (pon >= 0)
 			{
+			TBool pwr = (pon & 1) != 0;
+			if (pwr != sPower)
+				{
+				sPower = pwr;
+				PostKey(pwr ? TRawEvent::EKeyDown : TRawEvent::EKeyUp, EStdKeyDevice0);
+				Kern::Printf("[keys] Power %s (pon=0x%02x)", pwr ? "DOWN" : "UP", (unsigned)pon);
+				}
 			TBool dn = (pon & (1 << 1)) != 0;
 			if (dn != sVolDown)
 				{
