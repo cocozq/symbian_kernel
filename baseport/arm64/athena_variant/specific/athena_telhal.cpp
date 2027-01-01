@@ -518,18 +518,21 @@ namespace
 		NKern::Sleep(Max(1, NKern::TimerTicks(2)));
 		AthenaGpioWriteOut(48, 0);
 		// AK4376 dac-gpio (gpio27) PDN release: drive HIGH.
-		// Also enable PM660L GPIO5 (0x02:0xc400, akm,ldo-gpio) per sdm660-bbry-athena.dtsi:475,786.
+		// Also enable PM660L GPIO5 (0x02:0xc400, akm,ldo-gpio) per sdm660-bbry-athena.dtsi:475,786
+		// and pinctrl-spmi-gpio.c (LV_MV subtype 0x10: output value HIGH is bit 7 of 0x44!).
 		{
 		int t = AthenaSpmi_ReadByte(2, 0xc404), st = AthenaSpmi_ReadByte(2, 0xc405);
-		int pre40 = AthenaSpmi_ReadByte(2, 0xc440), pre46 = AthenaSpmi_ReadByte(2, 0xc446);
+		int pre40 = AthenaSpmi_ReadByte(2, 0xc440), pre44 = AthenaSpmi_ReadByte(2, 0xc444), pre46 = AthenaSpmi_ReadByte(2, 0xc446);
 		int w1 = AthenaSpmi_WriteByte(2, 0xc441, 0x00);	// DIG_VIN_CTL = VIN1
 		int w2 = AthenaSpmi_WriteByte(2, 0xc442, 0x05);	// DIG_PULL_CTL = NO_PULL
-		int w3 = AthenaSpmi_WriteByte(2, 0xc440, 0x11);	// MODE_CTL = OUTPUT (1<<4) | HIGH (1)
-		int w4 = AthenaSpmi_WriteByte(2, 0xc446, 0x80);	// EN_CTL = ENABLE
-		int post40 = AthenaSpmi_ReadByte(2, 0xc440), post46 = AthenaSpmi_ReadByte(2, 0xc446);
+		int w3 = AthenaSpmi_WriteByte(2, 0xc445, 0x00);	// DIG_OUT_CTL = CMOS push-pull
+		int w4 = AthenaSpmi_WriteByte(2, 0xc444, 0x80);	// LV_MV_DIG_OUT_SOURCE_CTL = OUTPUT_HIGH (bit 7)
+		int w5 = AthenaSpmi_WriteByte(2, 0xc440, 0x01);	// MODE_CTL = DIGITAL_OUTPUT
+		int w6 = AthenaSpmi_WriteByte(2, 0xc446, 0x80);	// EN_CTL = ENABLE
+		int post40 = AthenaSpmi_ReadByte(2, 0xc440), post44 = AthenaSpmi_ReadByte(2, 0xc444), post46 = AthenaSpmi_ReadByte(2, 0xc446);
 		int st1 = AthenaSpmi_ReadByte(2, 0xc408);
-		Kern::Printf("[audio] AK4376 PM660L GPIO5 type=%02x/%02x pre=%02x/%02x wr=%d/%d/%d/%d post=%02x/%02x st1=%02x",
-			t, st, pre40, pre46, w1, w2, w3, w4, post40, post46, st1);
+		Kern::Printf("[audio] AK4376 PM660L GPIO5 type=%02x/%02x pre=%02x/%02x/%02x wr=%d/%d/%d/%d/%d/%d post=%02x/%02x/%02x st1=%02x",
+			t, st, pre40, pre44, pre46, w1, w2, w3, w4, w5, w6, post40, post44, post46, st1);
 		}
 		AthenaGpioWriteOut(27, 1);
 		NKern::Sleep(Max(1, NKern::TimerTicks(10)));
