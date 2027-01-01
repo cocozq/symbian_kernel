@@ -671,26 +671,118 @@ namespace
 		Kern::Printf("[audio] TFA9892@34 vol=%d mute=%d -> r6=%02x0f wr=%d", aVol, (int)aMute, (unsigned)volByte, wr);
 		}
 
+	static void Ak4376Write(unsigned char aReg, unsigned char aVal)
+		{
+		unsigned char buf[2] = { aReg, aVal };
+		AthenaQupWrite(0x0c1b6000u, 0x10, buf, 2);
+		}
+
+	static void Ak4376SetPower(TBool aOn)
+		{
+		if (!gAudioProbed)
+			return;
+		if (A64Mutex_Init(gAudioI2cLock, gAudioI2cInit, _L("AudioI2c"), KMutexOrdGeneral0) != KErrNone)
+			return;
+		NKern::ThreadEnterCS();
+		Kern::MutexWait(*gAudioI2cLock);
+		if (aOn)
+			{
+			// Exact sequence from KEY2 sound/soc/codecs/akm/ak4376.c akm4376_set_hp(HP_ON)
+			Ak4376Write(0x0d, 0x73);	// HP_VOLUME_CONTROL
+			Ak4376Write(0x07, 0x21);	// DAC_MONO_MIXING: stereo
+			Ak4376Write(0x15, 0x21);	// AUDIO_IF_FORMAT: I2S 16-bit
+			Ak4376Write(0x00, 0x01);	// PMPLL=1
+			Ak4376Write(0x01, 0x01);	// PMCP1=1
+			NKern::Sleep(Max(1, NKern::TimerTicks(7)));
+			Ak4376Write(0x01, 0x31);	// PMLDO1P/N=1
+			NKern::Sleep(Max(1, NKern::TimerTicks(1)));
+			Ak4376Write(0x02, 0x01);	// PMDA=1
+			Ak4376Write(0x01, 0x33);	// PMCP2=1
+			NKern::Sleep(Max(1, NKern::TimerTicks(5)));
+			Ak4376Write(0x03, 0x53);	// HPL/HPR amp ON
+			}
+		else
+			{
+			// Exact sequence from akm4376_set_hp(HP_OFF)
+			Ak4376Write(0x03, 0x00);
+			Ak4376Write(0x01, 0x31);
+			Ak4376Write(0x02, 0x00);
+			Ak4376Write(0x01, 0x00);
+			Ak4376Write(0x00, 0x00);
+			}
+		Kern::MutexSignal(*gAudioI2cLock);
+		NKern::ThreadLeaveCS();
+		Kern::Printf("[audio] AK4376@10 %s", aOn ? "ON" : "OFF");
+		}
+
+	static void Ak4376SetVolume(TInt aVol, TBool aMute)
+		{
+		if (!gAudioProbed)
+			return;
+		if (aVol < 0) aVol = 0;
+		if (aVol > 10) aVol = 10;
+		// AK4376 0x0B/0x0C L/R output volume: 0x00..0x1F (0x00 = mute, 0x1F = max).
+		unsigned char v = (aMute || aVol == 0) ? 0x00u : (unsigned char)((aVol * 0x1fu) / 10);
+		if (A64Mutex_Init(gAudioI2cLock, gAudioI2cInit, _L("AudioI2c"), KMutexOrdGeneral0) != KErrNone)
+			return;
+		NKern::ThreadEnterCS();
+		Kern::MutexWait(*gAudioI2cLock);
+		Ak4376Write(0x0b, v);
+		Ak4376Write(0x0c, v);
+		Kern::MutexSignal(*gAudioI2cLock);
+		NKern::ThreadLeaveCS();
+		Kern::Printf("[audio] AK4376@10 vol=%d mute=%d -> 0x0b/0x0c=0x%02x", aVol, (int)aMute, (unsigned)v);
+		}
+
 	static TInt AudioControl(TUint32 aOp, TUint32 aArg)
 		{
 		++gAudioOps;
 		if (aOp == 1)
 			{
 			ProbeKey2Audio();
-			TfaSetPower(ETrue);
-			TfaSetVolume(gAudioVol, gAudioMute);
+			gAudioRoute = (TInt)aArg;
+			if (gAudioRoute == 2)
+				{
+				TfaSetPower(EFalse);
+				Ak4376SetPower(ETrue);
+				Ak4376SetVolume(gAudioVol, gAudioMute);
+				}
+			else
+				{
+				Ak4376SetPower(EFalse);
+				TfaSetPower(ETrue);
+				TfaSetVolume(gAudioVol, gAudioMute);
+				}
 			}
 		else if (aOp == 2)
 			{
 			TfaSetPower(EFalse);
+			Ak4376SetPower(EFalse);
 			}
 		switch (aOp)
 			{
-		case 1: gAudioRun = ETrue; gAudioRoute = (TInt)aArg; break;
+		case 1: gAudioRun = ETrue; break;
 		case 2: gAudioRun = EFalse; break;
-		case 3: gAudioRoute = (TInt)aArg; break;
-		case 4: gAudioVol = (TInt)aArg; if (gAudioRun) TfaSetVolume(gAudioVol, gAudioMute); break;
-		case 5: gAudioMute = (aArg != 0); if (gAudioRun) TfaSetVolume(gAudioVol, gAudioMute); break;
+		case 3:
+			gAudioRoute = (TInt)aArg;
+			if (gAudioRun)
+				{
+				if (gAudioRoute == 2)
+					{ TfaSetPower(EFalse); Ak4376SetPower(ETrue); Ak4376SetVolume(gAudioVol, gAudioMute); }
+				else
+					{ Ak4376SetPower(EFalse); TfaSetPower(ETrue); TfaSetVolume(gAudioVol, gAudioMute); }
+				}
+			break;
+		case 4:
+			gAudioVol = (TInt)aArg;
+			if (gAudioRun)
+				{ if (gAudioRoute == 2) Ak4376SetVolume(gAudioVol, gAudioMute); else TfaSetVolume(gAudioVol, gAudioMute); }
+			break;
+		case 5:
+			gAudioMute = (aArg != 0);
+			if (gAudioRun)
+				{ if (gAudioRoute == 2) Ak4376SetVolume(gAudioVol, gAudioMute); else TfaSetVolume(gAudioVol, gAudioMute); }
+			break;
 		default: break;
 			}
 		if (gAudioOps <= 16 || (aOp >= 1 && aOp <= 5))
