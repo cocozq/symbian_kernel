@@ -245,6 +245,38 @@ namespace
 		}
 
 	volatile TInt gQrtrChan = 0;						// channel id (edge<<8 | lcid) once Glink_Open returns > 0
+	volatile TInt gData5CntlChan = 0;
+	volatile TBool gData5SyncNeeded = EFalse;
+	volatile TBool gData5DtrNeeded = EFalse;
+
+	void Data5CntlRx(TAny*, const TUint8* aData, TInt aLen)
+		{
+		static const char KHex[] = "0123456789abcdef";
+		Kern::Printf("[data5-cntl] RX len=%d", aLen);
+		if (aData && aLen > 0)
+			{
+			TInt show = Min(aLen, 64);
+			for (TInt o = 0; o < show; o += 16)
+				{
+				char h[64];
+				TInt p = 0;
+				TInt n = Min(show - o, 16);
+				for (TInt i = 0; i < n; ++i)
+					{
+					TUint8 b = aData[o + i];
+					h[p++] = KHex[b >> 4];
+					h[p++] = KHex[b & 0xf];
+					h[p++] = ' ';
+					}
+				h[p] = 0;
+				Kern::Printf("[data5-cntl]   +%02d: %s", o, h);
+				}
+			if (aLen >= 12 && aData[0] == 1 && aData[4] == 0 && aData[6] == 2 && aData[8] == 0x27 && aData[9] == 0x00)
+				gData5SyncNeeded = ETrue;
+			else if (aLen >= 12 && aData[0] == 1 && aData[4] == 0 && aData[6] == 1 && aData[8] == 0x27 && aData[9] == 0x00)
+				gData5DtrNeeded = ETrue;
+			}
+		}
 
 	void QrtrRx(TAny*, const TUint8* aData, TInt aLen)
 		{
@@ -499,6 +531,23 @@ namespace
 
 	void QrtrFlushTx()
 		{
+		if (gData5SyncNeeded && gData5CntlChan > 0)
+			{
+			static TUint8 sSyncTxn = 0;
+			TUint8 txn = ++sSyncTxn;
+			if (txn == 0) txn = ++sSyncTxn;
+			TUint8 syncReq[12] = { 0x01, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, txn, 0x27, 0x00, 0x00, 0x00 };
+			TInt sr = Glink_TrySend(gData5CntlChan, syncReq, sizeof(syncReq));
+			Kern::Printf("[data5-cntl] TX QMI_CTL_SYNC_REQ (0x27) txn=%u -> r=%d", (unsigned)txn, sr);
+			if (sr == KErrNone)
+				gData5SyncNeeded = EFalse;
+			}
+		if (gData5DtrNeeded && gData5CntlChan > 0)
+			{
+			gData5DtrNeeded = EFalse;
+			TInt dr = Glink_SetSignals(gData5CntlChan, 0xc0000000u);	// SMD_DTR_SIG (bit31) | RTS/CTS (bit30)
+			Kern::Printf("[data5-cntl] TX ESignals DTR|RTS (0xc0000000) -> r=%d", dr);
+			}
 		TUint32 now = NKern::TickCount();
 		TUint32 stuckSince = 0;
 		for (;;)
@@ -922,6 +971,15 @@ namespace
 		QrtrFlushTx();
 
 		Kern::Printf("[wcn] QRTR router active on IPCRTR (chan=%d, node=%d); watching for modem services...", gQrtrChan, KQrtrNode);
+
+		// Open DATA5_CNTL from AP side so modem sees full GLINK channel open (EOpen + EOpenAck + intents).
+		// Required for stock KEY2 DPM OPEN_PORT control_port="DATA5_CNTL" & ds_rmnet_meta_sm EP Configuring.
+		if (gData5CntlChan <= 0)
+			{
+			TInt dc = Glink_Open(KSmemHostModem, "DATA5_CNTL", Data5CntlRx, NULL);
+			Kern::Printf("[data5-cntl] Glink_Open(\"DATA5_CNTL\") -> %d", dc);
+			if (dc > 0) gData5CntlChan = dc;
+			}
 
 		// T3: bring up KEY2 ADSP (PAS 1, lpass SMP2P/GLINK) once MSS+IPCRTR are already running.
 		TInt adspR = AthenaAdsp_Boot();
@@ -1386,8 +1444,8 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 				{
 				static TUint8 sFamBuf[32];
 				memcpy(sFamBuf, aPkt + 32, size);
-				sFamBuf[10] = 6;
-				Kern::Printf("[hub-relay] FWD WDS SET_IP_FAMILY (0x4d) -> IPv6 (6)");
+				sFamBuf[10] = 4;
+				Kern::Printf("[hub-relay] FWD WDS SET_IP_FAMILY (0x4d) -> IPv4 (4)");
 				QrtrSendRaw(ty, srcPort, dstNode, dstPort, sFamBuf, (TInt)size);
 				return KErrNone;
 				}
@@ -1396,16 +1454,16 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 				gDiagPostStartNet = ETrue;
 				if (size == 11)
 					{
-					// Keep modem crash-free in IPv6 mode while debugging ps_logging_helper.c:1043 & bringing up IMSS/IMSA.
+					// Test IPv4 + APN="3gnet" with DIAG_CTRL_MSG_FEATURE (8) reply active (vs T4b-38 ps_logging_helper.c:1043).
 					static TUint8 sSnBuf[32];
 					static const TUint8 kApnTlv[8] = { 0x14, 0x05, 0x00, '3', 'g', 'n', 'e', 't' };
 					memcpy(sSnBuf, aPkt + 32, size);
-					sSnBuf[10] = 6;
+					sSnBuf[10] = 4;
 					memcpy(sSnBuf + size, kApnTlv, sizeof(kApnTlv));
 					TUint16 newBody = (TUint16)((sSnBuf[5] | (sSnBuf[6] << 8)) + sizeof(kApnTlv));
 					sSnBuf[5] = (TUint8)newBody;
 					sSnBuf[6] = (TUint8)(newBody >> 8);
-					Kern::Printf("[hub-relay] FWD WDS START_NETWORK (0x20) port=0x%x txn=%u -> IPv6 (6) + APN=\"3gnet\"",
+					Kern::Printf("[hub-relay] FWD WDS START_NETWORK (0x20) port=0x%x txn=%u -> IPv4 (4) + APN=\"3gnet\"",
 						(unsigned)srcPort, (unsigned)txn);
 					QrtrSendRaw(ty, srcPort, dstNode, dstPort, sSnBuf, (TInt)size + (TInt)sizeof(kApnTlv));
 					return KErrNone;

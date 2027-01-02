@@ -33,10 +33,10 @@ enum { EVersion = 0, EVersionAck = 1, EOpen = 2, EClose = 3, EOpenAck = 4, EInte
 	EIntentReqAck = 8, ETxData = 9, ECloseAck = 11, ETxDataCont = 12, EReadNotif = 13, ERxDoneReuse = 14,
 	ESignals = 15 };
 const TUint32 KFifoSize = 0x4000, KReserve = 16;			// FIFO_FULL_RESERVE + TX_BLOCKED_CMD_RESERVE
-const TInt KChannels = 8, KIntents = 4, KRemoteIntents = 16, KIntentSize = 2048, KName = 32;
+const TInt KChannels = 64, KIntents = 4, KRemoteIntents = 16, KIntentSize = 2048, KName = 32;
 // our receive buffers per channel: KIntents advertised at open, the rest for the remote's intent requests
 const TInt KSlots = 8;
-const TInt KOutbox = 16, KOutMsg = 8 + KName;					// the longest control message: OPEN + its name
+const TInt KOutbox = 64, KOutMsg = 8 + KName;					// the longest control message: OPEN + its name
 const TInt KMostPosts = 2 + KIntents;							// one command's replies at most (OPEN_ACK, OPEN, INTENTs)
 
 struct SMsg { TUint16 iCmd, iParam1; TUint32 iParam2; };
@@ -333,7 +333,10 @@ static TBool RxOne(SEdge& E)										// one command; EFalse if it is not all th
 		if (!c)
 			c = NewChannel(E, name);
 		if (!c)
+			{
+			Kern::Printf("[glink %d] DROP EOpen \"%S\" (KChannels=%d full!)", E.iRemote, &name, KChannels);
 			return ETrue;
+			}
 		c->iRcid = m.iParam1;
 		Kern::Printf("[glink %d] remote opened \"%S\" (rcid %d, id %x)", E.iRemote, &name, c->iRcid, Id(E, *c));
 		Cmd(E, EOpenAck, c->iRcid, 0);
@@ -515,9 +518,16 @@ static TBool RxOne(SEdge& E)										// one command; EFalse if it is not all th
 		return ETrue;
 	case ECloseAck:
 	case EReadNotif:
-	case ESignals:
 		RxAdvance(E, sizeof(m));
 		return ETrue;
+	case ESignals:
+		{
+		RxAdvance(E, sizeof(m));
+		SChannel* c = ByRcid(E, m.iParam1);
+		TPtrC8 n(c ? c->iName : (const TUint8*)"?", c ? c->iNameLen : 1);
+		Kern::Printf("[glink %d] RX ESignals rcid=%u (\"%S\") sig=0x%08x", E.iRemote, (unsigned)m.iParam1, &n, (unsigned)m.iParam2);
+		return ETrue;
+		}
 	default:
 		++E.iBadCmds;
 		Kern::Printf("[glink] unknown command %d: dropping the FIFO's contents", m.iCmd);
@@ -761,6 +771,20 @@ TInt Glink_TrySend(TInt aChannel, const TAny* aData, TInt aLen)
 	NKern::ThreadEnterCS();
 	Kern::MutexWait(*LifeLock);
 	TInt r = SendLocked(aChannel, aData, aLen, ETrue, EFalse);
+	Kern::MutexSignal(*LifeLock);
+	NKern::ThreadLeaveCS();
+	return r;
+	}
+
+TInt Glink_SetSignals(TInt aChannel, TUint32 aSigs)
+	{
+	if (!LifeLock || aChannel <= 0 || (aChannel >> 8) >= KEdges)
+		return KErrArgument;
+	NKern::ThreadEnterCS();
+	Kern::MutexWait(*LifeLock);
+	SEdge& E = Edges[aChannel >> 8];
+	SChannel* c = ByLcid(E, aChannel & 0xff);
+	TInt r = (E.iUp && c && c->iOpenSent) ? (Cmd(E, ESignals, c->iLcid, aSigs), KErrNone) : KErrNotReady;
 	Kern::MutexSignal(*LifeLock);
 	NKern::ThreadLeaveCS();
 	return r;

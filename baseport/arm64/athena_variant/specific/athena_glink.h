@@ -9,6 +9,7 @@ TInt Glink_Start(TInt aRemote);								// KSmemHostModem = 1
 TInt Glink_Open(TInt aRemote, const char* aName, TGlinkRx aRx, TAny* aPtr);
 TInt Glink_Send(TInt aChannel, const TAny* aData, TInt aLen);
 TInt Glink_TrySend(TInt aChannel, const TAny* aData, TInt aLen);
+TInt Glink_SetSignals(TInt aChannel, TUint32 aSigs);
 TInt Glink_Stop(TInt aRemote);
 TBool Glink_IsVersionAcked(TInt aRemote);
 void Glink_Dump(void (*aSay)(const char*, ...));
