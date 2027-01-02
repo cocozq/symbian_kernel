@@ -22,6 +22,7 @@ TInt AthenaMss_BootModem();
 void AthenaMss_ReserveMdt();
 void AthenaIpa_HwInit();
 TBool Ipa_IsDataReady();
+extern TBool gDiagPostStartNet;
 void AthenaAudio_ProbeOnce();
 TInt AthenaRpm_MssReleaseProxy();
 TBool AthenaSd_IsReady();
@@ -1024,11 +1025,61 @@ namespace
 					if (IsHubClientPort(dstPort))
 						{
 						if (dstPort >= 0x2a && dstPort <= 0x2d && size >= 7)
+							{
+							TUint16 mid = (TUint16)(local[35] | (local[36] << 8));
 							Kern::Printf("[hub-data] RX port=0x%x ty=%u txn=%u id=0x%x len=%u",
 								(unsigned)dstPort, (unsigned)local[32],
-								(unsigned)(local[33] | (local[34] << 8)),
-								(unsigned)(local[35] | (local[36] << 8)),
-								(unsigned)size);
+								(unsigned)(local[33] | (local[34] << 8)), (unsigned)mid, (unsigned)size);
+							if (mid == 0x0049 || mid == 0x002a || mid == 0x0020 || mid == 0x002b || mid == 0x0022 ||
+								(dstPort == 0x2c && mid == 0x0020))
+								{
+								static const char kH[] = "0123456789abcdef";
+								TInt maxB = (mid == 0x002b || dstPort == 0x2c) ? Min((TInt)size, 96) : Min((TInt)size, 36);
+								for (TInt off = 0; off < maxB; off += 32)
+									{
+									char hex[104]; TInt pos = 0;
+									for (TInt i = off; i < maxB && i < off + 32; ++i)
+										{
+										hex[pos++] = kH[local[32 + i] >> 4];
+										hex[pos++] = kH[local[32 + i] & 0xf];
+										hex[pos++] = ' ';
+										}
+									hex[pos] = 0;
+									Kern::Printf("[hub-hex] RX p=0x%x id=0x%x+%d: %s", (unsigned)dstPort, (unsigned)mid, off, hex);
+									}
+								if (mid == 0x002b && size >= 7)
+									{
+									// Decode key TLVs of GET_PROFILE_SETTINGS: 0x10 name, 0x11 pdp, 0x14 apn
+									TInt bodyEnd = Min((TInt)size, 7 + (TInt)(local[37] | (local[38] << 8)));
+									TInt p = 7;
+									char pName[36]; pName[0] = 0;
+									char pApn[36]; pApn[0] = 0;
+									TInt pPdp = -1;
+									while (p + 3 <= bodyEnd)
+										{
+										TUint8 tt = local[32 + p];
+										TUint16 tl = (TUint16)(local[32 + p + 1] | (local[32 + p + 2] << 8));
+										p += 3;
+										if (p + tl > bodyEnd) break;
+										if (tt == 0x11 && tl >= 1) pPdp = local[32 + p];
+										if (tt == 0x10 || tt == 0x14)
+											{
+											char* dst = (tt == 0x10) ? pName : pApn;
+											TInt n = Min((TInt)tl, 35);
+											for (TInt k = 0; k < n; ++k)
+												{
+												TUint8 ch = local[32 + p + k];
+												dst[k] = (ch >= 32 && ch < 127) ? (char)ch : '.';
+												}
+											dst[n] = 0;
+											}
+										p += tl;
+										}
+									Kern::Printf("[wds-prof] txn=%u pdp=%d name=\"%s\" apn=\"%s\"",
+										(unsigned)(local[33] | (local[34] << 8)), pPdp, pName, pApn);
+									}
+								}
+							}
 						WriteLe32(local + 16, 0);	// confirm_rx already handled by kernel
 						HubPushPkt(local, (TInt)(32 + size));
 						break;
@@ -1254,31 +1305,87 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 		if (!IsHubClientPort(srcPort))
 			return KErrNone;	// ignore HWHUB internal RMTFS/Locator/TFTP traffic
 		if (srcPort >= 0x2a && srcPort <= 0x2d && size >= 7)
+			{
+			TUint16 mid = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
 			Kern::Printf("[hub-data] TX port=0x%x dst=%u:%u ty=%u txn=%u id=0x%x len=%u",
 				(unsigned)srcPort, (unsigned)dstNode, (unsigned)dstPort, (unsigned)aPkt[32],
-				(unsigned)(aPkt[33] | (aPkt[34] << 8)),
-				(unsigned)(aPkt[35] | (aPkt[36] << 8)),
-				(unsigned)size);
+				(unsigned)(aPkt[33] | (aPkt[34] << 8)), (unsigned)mid, (unsigned)size);
+			if (mid == 0x0020 || mid == 0x00a2)
+				{
+				char hex[120]; TInt pos = 0;
+				for (TInt i = 0; i < (TInt)size && i < 36 && pos < 114; ++i)
+					{
+					static const char kH[] = "0123456789abcdef";
+					hex[pos++] = kH[aPkt[32 + i] >> 4]; hex[pos++] = kH[aPkt[32 + i] & 0xf]; hex[pos++] = ' ';
+					}
+				hex[pos] = 0;
+				Kern::Printf("[hub-hex] TX p=0x%x id=0x%x: %s", (unsigned)srcPort, (unsigned)mid, hex);
+				}
+			}
+		if (srcPort == 0x2d && size >= 7 && aPkt[32] == 0)
+			{
+			TUint16 msgId = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
+			if (msgId == 0x0020 && gQrtrChan > 0)
+				{
+				// Match stock KEY2 /bin/netmgrd QMI_DPM_OPEN_PORT:
+				//   prepend TLV 0x10 control_port_list = [{ port_name="DATA5_CNTL", ep_type=4 (EMBEDDED), iface_id=1 }]
+				static TUint8 sDpmBuf[96];
+				static const TUint8 kCtrlTlv[23] = {
+					0x10, 0x14, 0x00,
+					0x01,
+					0x0a, 'D', 'A', 'T', 'A', '5', '_', 'C', 'N', 'T', 'L',
+					0x04, 0x00, 0x00, 0x00,
+					0x01, 0x00, 0x00, 0x00
+				};
+				TInt tlvLen = (TInt)size - 7;
+				memcpy(sDpmBuf, aPkt + 32, 7);
+				memcpy(sDpmBuf + 7, kCtrlTlv, sizeof(kCtrlTlv));
+				if (tlvLen > 0)
+					memcpy(sDpmBuf + 7 + sizeof(kCtrlTlv), aPkt + 39, tlvLen);
+				TUint16 newBodyLen = (TUint16)((aPkt[37] | (aPkt[38] << 8)) + sizeof(kCtrlTlv));
+				sDpmBuf[5] = (TUint8)newBodyLen;
+				sDpmBuf[6] = (TUint8)(newBodyLen >> 8);
+				Kern::Printf("[hub-relay] FWD DPM OPEN_PORT (0x20) +TLV 0x10 control_port=\"DATA5_CNTL\" (4,1)");
+				QrtrSendRaw(ty, srcPort, dstNode, dstPort, sDpmBuf, (TInt)size + (TInt)sizeof(kCtrlTlv));
+				return KErrNone;
+				}
+			}
+		if (srcPort == 0x2c && size >= 7 && aPkt[32] == 0)
+			{
+			TUint16 msgId = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
+			if (msgId == 0x0020 && gQrtrChan > 0)
+				{
+				// Match stock KEY2 vendor /etc/data/netmgr_config.xml "Starlord" (SDM660):
+				//   ul_agg=7, dl_agg=7, dl_agg_pkt=10, dl_agg_size=8192
+				static TUint8 sWdaBuf[64];
+				memcpy(sWdaBuf, aPkt + 32, size);
+				TInt bodyEnd = Min((TInt)size, 7 + (TInt)(sWdaBuf[5] | (sWdaBuf[6] << 8)));
+				TInt p = 7;
+				while (p + 3 <= bodyEnd)
+					{
+					TUint8 tt = sWdaBuf[p];
+					TUint16 tl = (TUint16)(sWdaBuf[p + 1] | (sWdaBuf[p + 2] << 8));
+					p += 3;
+					if (p + tl > bodyEnd) break;
+					if ((tt == 0x12 || tt == 0x13) && tl == 4) { sWdaBuf[p] = 7; sWdaBuf[p+1] = 0; sWdaBuf[p+2] = 0; sWdaBuf[p+3] = 0; }
+					else if (tt == 0x15 && tl == 4) { sWdaBuf[p] = 10; sWdaBuf[p+1] = 0; sWdaBuf[p+2] = 0; sWdaBuf[p+3] = 0; }
+					else if (tt == 0x16 && tl == 4) { sWdaBuf[p] = 0; sWdaBuf[p+1] = 0x20; sWdaBuf[p+2] = 0; sWdaBuf[p+3] = 0; }
+					p += tl;
+					}
+				Kern::Printf("[hub-relay] FWD WDA SET_DATA_FORMAT (0x20) Starlord: ul=7 dl=7 pkt=10 sz=8192");
+				QrtrSendRaw(ty, srcPort, dstNode, dstPort, sWdaBuf, (TInt)size);
+				return KErrNone;
+				}
+			}
 		if ((srcPort == 0x2a || srcPort == 0x2b) && size >= 7 && aPkt[32] == 0)
 			{
 			TUint16 txn = (TUint16)aPkt[33] | ((TUint16)aPkt[34] << 8);
 			TUint16 msgId = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
-			if (msgId == 0x0020)
+			if (msgId == 0x0020 && gQrtrChan > 0)
 				{
-				// Temporarily hold WDS START_NETWORK until ps_logging_helper.c:1043 DPL assert is resolved,
-				// keeping SIM1 + UNICOM LTE + Wi-Fi + speaker audio + VolUp/VolDown online.
-				Kern::Printf("[hub-relay] paused WDS START_NETWORK (0x20) port=0x%x txn=%u -> err=14", (unsigned)srcPort, (unsigned)txn);
-				TUint8 resp[32 + 14];
-				TUint32 hdr[8] = { 1, KQrtrTypeData, dstNode, dstPort, 0, 14, KQrtrNode, srcPort };
-				for (TInt i = 0; i < 8; ++i) WriteLe32(resp + i * 4, hdr[i]);
-				resp[32] = 2;
-				resp[33] = (TUint8)txn; resp[34] = (TUint8)(txn >> 8);
-				resp[35] = 0x20; resp[36] = 0x00;
-				resp[37] = 7; resp[38] = 0;
-				resp[39] = 0x02; resp[40] = 4; resp[41] = 0;
-				resp[42] = 1; resp[43] = 0; resp[44] = 14; resp[45] = 0;	// QMI_ERR_CALL_FAILED
-				HubPushPkt(resp, sizeof(resp));
-				return KErrNone;
+				gDiagPostStartNet = ETrue;
+				Kern::Printf("[hub-relay] FWD WDS START_NETWORK (0x20) port=0x%x txn=%u len=%u (clean IPv4 + live KEY2 IPA regs)",
+					(unsigned)srcPort, (unsigned)txn, (unsigned)size);
 				}
 			}
 	// Allow MODEMD NAS SET_SYSTEM_SELECTION_PREFERENCE (0x33) now that IPA v2.6L + BAM EP3/4/5 + anoc2_smmu are UP,
