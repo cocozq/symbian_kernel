@@ -175,9 +175,9 @@ namespace
 
 	inline TBool IsHubClientPort(TUint32 aPort)
 		{
-		// T2: DMS(0x20), UIM(0x21), NAS(0x22), VOICE(0x23), SSCTL(0x25), WMS(0x27).
-		// Leave WLFW(0x26) to the kernel. Allow WDS/WDA/DPM(0x2a..0x2d) only once IPA v2.6L BAM data path is up.
-		if ((aPort >= 0x20 && aPort <= 0x25) || aPort == 0x27)
+		// T2: DMS(0x20), UIM(0x21), NAS(0x22), VOICE(0x23), SSCTL(0x25), WMS(0x27), IMSA(0x2e), IMSS(0x2f).
+		// Leave WLFW(0x26) to the kernel and 0x28 for GNSSD LOC. Allow WDS/WDA/DPM(0x2a..0x2d) only once IPA v2.6L BAM data path is up.
+		if ((aPort >= 0x20 && aPort <= 0x25) || aPort == 0x27 || aPort == 0x2e || aPort == 0x2f)
 			return ETrue;
 		return Ipa_IsDataReady() && aPort >= 0x2a && aPort <= 0x2d;
 		}
@@ -1024,17 +1024,18 @@ namespace
 					++dataIn;
 					if (IsHubClientPort(dstPort))
 						{
-						if (dstPort >= 0x2a && dstPort <= 0x2d && size >= 7)
+						if ((dstPort >= 0x2a && dstPort <= 0x2f) && size >= 7)
 							{
 							TUint16 mid = (TUint16)(local[35] | (local[36] << 8));
 							Kern::Printf("[hub-data] RX port=0x%x ty=%u txn=%u id=0x%x len=%u",
 								(unsigned)dstPort, (unsigned)local[32],
 								(unsigned)(local[33] | (local[34] << 8)), (unsigned)mid, (unsigned)size);
 							if (mid == 0x0049 || mid == 0x002a || mid == 0x0020 || mid == 0x002b || mid == 0x0022 ||
-								(dstPort == 0x2c && mid == 0x0020))
+								(dstPort == 0x2c && mid == 0x0020) || dstPort == 0x2e || dstPort == 0x2f)
 								{
 								static const char kH[] = "0123456789abcdef";
-								TInt maxB = (mid == 0x002b || dstPort == 0x2c) ? Min((TInt)size, 96) : Min((TInt)size, 36);
+								TInt maxB = (mid == 0x001e) ? Min((TInt)size, 192) :
+									((mid == 0x002b || dstPort == 0x2c) ? Min((TInt)size, 96) : Min((TInt)size, 36));
 								for (TInt off = 0; off < maxB; off += 32)
 									{
 									char hex[104]; TInt pos = 0;
@@ -1304,7 +1305,7 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 		{
 		if (!IsHubClientPort(srcPort))
 			return KErrNone;	// ignore HWHUB internal RMTFS/Locator/TFTP traffic
-		if (srcPort >= 0x2a && srcPort <= 0x2d && size >= 7)
+		if ((srcPort >= 0x2a && srcPort <= 0x2f) && size >= 7)
 			{
 			TUint16 mid = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
 			Kern::Printf("[hub-data] TX port=0x%x dst=%u:%u ty=%u txn=%u id=0x%x len=%u",
@@ -1355,7 +1356,7 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 			TUint16 msgId = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
 			if (msgId == 0x0020 && gQrtrChan > 0)
 				{
-				// Match stock KEY2 vendor /etc/data/netmgr_config.xml "Starlord" (SDM660):
+				// Match stock KEY2 vendor /etc/data/netmgr_config.xml "Starlord" (SDM660) & live LOS dmesg:
 				//   ul_agg=7, dl_agg=7, dl_agg_pkt=10, dl_agg_size=8192
 				static TUint8 sWdaBuf[64];
 				memcpy(sWdaBuf, aPkt + 32, size);
@@ -1381,10 +1382,35 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 			{
 			TUint16 txn = (TUint16)aPkt[33] | ((TUint16)aPkt[34] << 8);
 			TUint16 msgId = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
+			if (msgId == 0x004d && gQrtrChan > 0 && size == 11)
+				{
+				static TUint8 sFamBuf[32];
+				memcpy(sFamBuf, aPkt + 32, size);
+				sFamBuf[10] = 6;
+				Kern::Printf("[hub-relay] FWD WDS SET_IP_FAMILY (0x4d) -> IPv6 (6)");
+				QrtrSendRaw(ty, srcPort, dstNode, dstPort, sFamBuf, (TInt)size);
+				return KErrNone;
+				}
 			if (msgId == 0x0020 && gQrtrChan > 0)
 				{
 				gDiagPostStartNet = ETrue;
-				Kern::Printf("[hub-relay] FWD WDS START_NETWORK (0x20) port=0x%x txn=%u len=%u (clean IPv4 + live KEY2 IPA regs)",
+				if (size == 11)
+					{
+					// Keep modem crash-free in IPv6 mode while debugging ps_logging_helper.c:1043 & bringing up IMSS/IMSA.
+					static TUint8 sSnBuf[32];
+					static const TUint8 kApnTlv[8] = { 0x14, 0x05, 0x00, '3', 'g', 'n', 'e', 't' };
+					memcpy(sSnBuf, aPkt + 32, size);
+					sSnBuf[10] = 6;
+					memcpy(sSnBuf + size, kApnTlv, sizeof(kApnTlv));
+					TUint16 newBody = (TUint16)((sSnBuf[5] | (sSnBuf[6] << 8)) + sizeof(kApnTlv));
+					sSnBuf[5] = (TUint8)newBody;
+					sSnBuf[6] = (TUint8)(newBody >> 8);
+					Kern::Printf("[hub-relay] FWD WDS START_NETWORK (0x20) port=0x%x txn=%u -> IPv6 (6) + APN=\"3gnet\"",
+						(unsigned)srcPort, (unsigned)txn);
+					QrtrSendRaw(ty, srcPort, dstNode, dstPort, sSnBuf, (TInt)size + (TInt)sizeof(kApnTlv));
+					return KErrNone;
+					}
+				Kern::Printf("[hub-relay] FWD WDS START_NETWORK (0x20) port=0x%x txn=%u len=%u",
 					(unsigned)srcPort, (unsigned)txn, (unsigned)size);
 				}
 			}

@@ -2836,6 +2836,38 @@ namespace IpaV26
 			sPrevSw2 = sw2Now; sPrevSw4 = sw4Now; sPrevSw5 = sw5Now;
 			}
 
+		// One-shot post-START_NETWORK hardware status snapshot (at +2s and +8s)
+		static TUint32 sSnStartTick = 0;
+		static TInt sSnSnap = 0;
+		if (gDiagPostStartNet && sSnSnap < 2)
+			{
+			TUint32 now = NKern::TickCount();
+			if (!sSnStartTick) sSnStartTick = now;
+			TUint32 thresh = (sSnSnap == 0) ? (TUint32)NKern::TimerTicks(2000) : (TUint32)NKern::TimerTicks(8000);
+			if ((TUint32)(now - sSnStartTick) >= thresh)
+				{
+				++sSnSnap;
+				Kern::Printf("[ipa26-snap#%d] EP2 c=%08x ev=%08x sw=%08x irq=%08x | EP4 c=%08x ev=%08x sw=%08x | EP5 c=%08x ev=%08x sw=%08x irq=%08x",
+					sSnSnap,
+					(unsigned)Reg(gBamBase, BamPCtrl(2)), (unsigned)Reg(gBamBase, BamPEvntReg(2)),
+					(unsigned)Reg(gBamBase, BamPSwOfsts(2)), (unsigned)Reg(gBamBase, BamPIrqStts(2)),
+					(unsigned)Reg(gBamBase, BamPCtrl(4)), (unsigned)Reg(gBamBase, BamPEvntReg(4)),
+					(unsigned)Reg(gBamBase, BamPSwOfsts(4)),
+					(unsigned)Reg(gBamBase, BamPCtrl(5)), (unsigned)Reg(gBamBase, BamPEvntReg(5)),
+					(unsigned)Reg(gBamBase, BamPSwOfsts(5)), (unsigned)Reg(gBamBase, BamPIrqStts(5)));
+				Kern::Printf("[ipa26-snap#%d] IPA ver=%08x route=%08x comp=%08x bam_cnfg=%08x",
+					sSnSnap,
+					(unsigned)Reg(gIpaBase, KOffVersion), (unsigned)Reg(gIpaBase, KOffRoute),
+					(unsigned)Reg(gIpaBase, KOffCompCfg), (unsigned)Reg(gBamBase, KBamCnfg));
+				Kern::Printf("[ipa26-snap#%d] EP4 mode=%08x rt=%08x hdr=%08x st=%08x | EP5 hdr=%08x hext=%08x aggr=%08x",
+					sSnSnap,
+					(unsigned)Reg(gIpaBase, EpMode(4)), (unsigned)Reg(gIpaBase, EpRoute(4)),
+					(unsigned)Reg(gIpaBase, EpHdr(4)), (unsigned)Reg(gIpaBase, EpStatus(4)),
+					(unsigned)Reg(gIpaBase, EpHdr(5)), (unsigned)Reg(gIpaBase, EpHdrExt(5)),
+					(unsigned)Reg(gIpaBase, EpAggr(5)));
+				}
+			}
+
 		NKern::FMWait(&gCellLock);
 		TBool started = gStarted;
 		TUint8 mux = gMux;
@@ -3576,6 +3608,7 @@ void WcnServices_OnData(TWcnQrtrSendFn aSend, TWcnQrtrTryFn aTry, TUint32 aSrcNo
 			{
 			static TUint32 sDiagLogCnt[3] = { 0, 0, 0 };
 			static TUint32 sDiagPostCnt = 0;
+			static TBool sDiagFeatSent = EFalse;
 			TInt idx = (TInt)(aDstPort - KPortDiagCntl);
 			++sDiagLogCnt[idx];
 			TBool logPost = (gDiagPostStartNet && ++sDiagPostCnt <= 24);
@@ -3588,6 +3621,23 @@ void WcnServices_OnData(TWcnQrtrSendFn aSend, TWcnQrtrTryFn aTry, TUint32 aSrcNo
 				Kern::Printf("[diag-qrtr] %sport=0x%x #%u t=%ums from %u:%u sz=%d w=%08x %08x %08x %08x",
 					logPost ? "POST " : "", (unsigned)aDstPort, (unsigned)sDiagLogCnt[idx],
 					(unsigned)NKern::TickCount(), aSrcNode, aSrcPort, aSize, w0, w1, w2, w3);
+				}
+			// Reply to DIAG_CTRL_MSG_FEATURE (8) once per boot per diag_masks.c:537-573
+			// (FEATURE_MASK_LEN=4, F_DIAG_FEATURE_MASK_SUPPORT=bit0, F_DIAG_SOCKETS_ENABLED=bit13)
+			if (aDstPort == KPortDiagCntl && !sDiagFeatSent && aSize >= 12 && Rd32(aData) == 8u)
+				{
+				sDiagFeatSent = ETrue;
+				TUint8 fm[16];
+				Wr32(fm + 0, 8u);		// ctrl_pkt_id = DIAG_CTRL_MSG_FEATURE
+				Wr32(fm + 4, 8u);		// ctrl_pkt_data_len = 4 + FEATURE_MASK_LEN(4)
+				Wr32(fm + 8, 4u);		// feature_mask_len = 4
+				fm[12] = 0x01u;			// F_DIAG_FEATURE_MASK_SUPPORT
+				fm[13] = 0x20u;			// F_DIAG_SOCKETS_ENABLED
+				fm[14] = 0x00u;
+				fm[15] = 0x00u;
+				Kern::Printf("[diag-qrtr] TX DIAG_CTRL_MSG_FEATURE (8) -> %u:%u (mask=01 20 00 00)",
+					(unsigned)aSrcNode, (unsigned)aSrcPort);
+				aSend(KQrtrTypeData, KPortDiagCntl, aSrcNode, aSrcPort, fm, sizeof(fm));
 				}
 			}
 			break;
@@ -3659,6 +3709,12 @@ void WcnServices_OnServer(TWcnQrtrSendFn aSend, TBool aAdded, TUint32 aService, 
 		return;
 		}
 	// Track Phase T1 read-only telephony services (DMS=2, NAS=3, UIM=11, PDC=36)
+	if (aService == 18 || aService == 33)
+		{
+		Kern::Printf("[tel-ims] service 0x%x (%u) %s at %u:%u",
+			(unsigned)aService, (unsigned)aService, aAdded ? "ONLINE" : "DOWN", aNode, aPort);
+		return;
+		}
 	if (aService == 2 || aService == 3 || aService == 11 || aService == 36)
 		{
 		STelSvc* svc = (aService == 2) ? &gDms : (aService == 3) ? &gNas : (aService == 11) ? &gUim : &gPdc;
