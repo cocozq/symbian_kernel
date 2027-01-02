@@ -1426,12 +1426,11 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 					TUint16 tl = (TUint16)(sWdaBuf[p + 1] | (sWdaBuf[p + 2] << 8));
 					p += 3;
 					if (p + tl > bodyEnd) break;
-					if ((tt == 0x12 || tt == 0x13) && tl == 4) { sWdaBuf[p] = 7; sWdaBuf[p+1] = 0; sWdaBuf[p+2] = 0; sWdaBuf[p+3] = 0; }
-					else if (tt == 0x15 && tl == 4) { sWdaBuf[p] = 10; sWdaBuf[p+1] = 0; sWdaBuf[p+2] = 0; sWdaBuf[p+3] = 0; }
+					if (tt == 0x15 && tl == 4) { sWdaBuf[p] = 10; sWdaBuf[p+1] = 0; sWdaBuf[p+2] = 0; sWdaBuf[p+3] = 0; }
 					else if (tt == 0x16 && tl == 4) { sWdaBuf[p] = 0; sWdaBuf[p+1] = 0x20; sWdaBuf[p+2] = 0; sWdaBuf[p+3] = 0; }
 					p += tl;
 					}
-				Kern::Printf("[hub-relay] FWD WDA SET_DATA_FORMAT (0x20) Starlord: ul=7 dl=7 pkt=10 sz=8192");
+				Kern::Printf("[hub-relay] FWD WDA SET_DATA_FORMAT (0x20): ul=5 dl=5 (QMAP v1) pkt=10 sz=8192");
 				QrtrSendRaw(ty, srcPort, dstNode, dstPort, sWdaBuf, (TInt)size);
 				// Also send QMI_WDA_SET_QMAP_SETTINGS_REQ_V01 (0x2b) matching KEY2 netmgrd (0x16ca10):
 				//   TLV 0x10 in_band_flow_control=1, TLV 0x11 ep_id={EMBEDDED=4, iface=1}

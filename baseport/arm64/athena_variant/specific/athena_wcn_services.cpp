@@ -2451,7 +2451,7 @@ namespace IpaV26
 	const TInt KDescFifoBytes = KDescCount * 8;
 	const TInt KTxSlots = 32, KTxSlotSz = 2048;
 	const TInt KLanBufs = 16, KLanBufSz = 4096;
-	const TInt KRxBufs = 32, KRxBufSz = 4096;
+	const TInt KRxBufs = 32, KRxBufSz = 8192;	// match live LOS dl_agg_size=8192 (rx_buff_sz=7808)
 	const TInt KIpMax = 1500, KRxPkts = 64, KTxPkts = 32;
 
 	struct SBamPipe
@@ -2561,6 +2561,11 @@ namespace IpaV26
 		TUint32* rtTbl = (TUint32*)(gTblDma.iLin + 0x000);
 		for (TInt i = 0; i < 15; ++i)
 			rtTbl[i] = z;
+		// Match-all UL routing rule for AP rt_tbl[7] -> EP9 (Q6_WAN_CONS), ipa_hw_defs.h:84
+		// (en_rule=0, pipe_dest_idx=9, system=0, hdr_offset=0, proc_ctx=0)
+		Wr32(gZeroDma.iLin + 0x100, (9u << 16));
+		Wr32(gZeroDma.iLin + 0x104, 0);
+		rtTbl[7] = z + 0x100u;
 		TUint32* fltTbl = (TUint32*)(gTblDma.iLin + 0x080);
 		fltTbl[0] = (0xFFFFFu << 1) | 0x1u;	// match bb-kernel ipa.c:2608
 		for (TInt i = 1; i < 22; ++i)
@@ -2821,6 +2826,15 @@ namespace IpaV26
 			TUint32 bufIdx = (ring[idx].iAddr - gLanDma.iPhys) / (TUint32)KLanBufSz;
 			if (bufIdx < (TUint32)KLanBufs)
 				{
+				if (gLanEvents < 4)
+					{
+					const TUint8* d = gLanDma.iLin + bufIdx * (TUint32)KLanBufSz;
+					TUint16 l = ring[idx].iSize;
+					Kern::Printf("[ipa26-ep2#%u] len=%u %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x | %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+						(unsigned)gLanEvents, (unsigned)l,
+						d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7],d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15],
+						d[16],d[17],d[18],d[19],d[20],d[21],d[22],d[23],d[24],d[25],d[26],d[27],d[28],d[29],d[30],d[31]);
+					}
 				PipePush(gLanPipe, gLanDma.iPhys + bufIdx * (TUint32)KLanBufSz, (TUint16)KLanBufSz, KDescEot);
 				lanDoorbell = ETrue;
 				++gLanEvents;
@@ -2938,6 +2952,14 @@ namespace IpaV26
 			TUint32 bufIdx = (ring[idx].iAddr - gRxDma.iPhys) / (TUint32)KRxBufSz;
 			if (bufIdx < (TUint32)KRxBufs && n >= 4 && n <= (TUint16)KRxBufSz)
 				{
+				static TInt sRxLog = 0;
+				if (sRxLog < 4)
+					{
+					const TUint8* d = gRxDma.iLin + bufIdx * (TUint32)KRxBufSz;
+					Kern::Printf("[ipa26-ep5#%d] len=%u %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+						sRxLog++, (unsigned)n,
+						d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7],d[8],d[9],d[10],d[11]);
+					}
 				memcpy(sRxCopy, gRxDma.iLin + bufIdx * KRxBufSz, (n + 15u) & ~15u);
 				DeaggregateQmap(sRxCopy, n);
 				}
