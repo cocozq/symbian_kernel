@@ -14,6 +14,8 @@
 #include <platform.h>
 #include "board.h"
 #include "../../sdm670_assp/qcom_scm.h"
+#include "../../sdm670_assp/qcom_smem.h"
+#include "../../sdm670_assp/qcom_smp2p.h"
 #include "athena_wcn_services.h"
 
 TInt WcnFw_Find(const char* aName, TUint64& aSize);
@@ -2398,7 +2400,7 @@ namespace IpaV26
 	inline TUint32 BamPDescAddr(TUint32 p) { return 0x1381cu + 0x1000u * p; }
 	inline TUint32 BamPFifoSizes(TUint32 p) { return 0x13820u + 0x1000u * p; }
 	const TUint32 KP_En = 0x02u, KP_DirRx = 0x08u, KP_SysMode = 0x20u;
-	const TUint16 KDescEot = 0x4000u, KDescCmd = 0x0800u;
+	const TUint16 KDescEot = 0x4000u, KDescImme = 0x0100u;	// msm-sps.h: SPS_IOVEC_FLAG_EOT=0x4000, SPS_IOVEC_FLAG_IMME=0x0100
 
 	// IPA v2.0/v2.6L endpoint init registers (ipa_reg.h, relative to 0x147c0000)
 	inline TUint32 EpCtrl(TUint32 n) { return 0x070u + 4u * n; }
@@ -2549,26 +2551,37 @@ namespace IpaV26
 		{
 		if (!AllocDma(gTblDma, 4096) || !AllocDma(gZeroDma, 8192))
 			return EFalse;
-		// Zero-filled header/routing/filter/SRAM init payloads in DMA RAM (matching ipa_v2_6L + sdm670_assp)
+		// Zero-filled header/routing/filter/SRAM init payloads in DMA RAM (matching bb-kernel-sdm660 ipa_v2/ipa.c)
+		// IPA_MEM_v2_6L_RAM_V4/V6_FLT_SIZE = 88 (22 u32: pipe bitmap + 21 empty_rt ptrs)
+		// IPA_MEM_v2_6L_RAM_V4/V6_RT_SIZE  = 60 (15 u32: 15 empty_rt ptrs)
 		TUint32 p = gTblDma.iPhys;
 		TUint32 z = gZeroDma.iPhys;
+		const TUint32 KRtSize = 15u * 4u;	// 60 bytes
+		const TUint32 KFltSize = 22u * 4u;	// 88 bytes (num_pipes = 20 -> bitmap + 21 ptrs)
+		TUint32* rtTbl = (TUint32*)(gTblDma.iLin + 0x000);
+		for (TInt i = 0; i < 15; ++i)
+			rtTbl[i] = z;
+		TUint32* fltTbl = (TUint32*)(gTblDma.iLin + 0x080);
+		fltTbl[0] = (0xFFFFFu << 1) | 0x1u;	// match bb-kernel ipa.c:2608
+		for (TInt i = 1; i < 22; ++i)
+			fltTbl[i] = z;
 		// Offset 0x100: cmd payloads (each 16B aligned, ipa_hw_defs.h)
 		TUint8* c = gTblDma.iLin + 0x100;
 		// [0] IPA_HDR_INIT_LOCAL (9): src_addr=z, size=KModemHdrSz (320), dst_addr=KModemHdr
 		Wr32(c + 0, z);
 		Wr32(c + 4, KModemHdrSz | (KModemHdr << 12));
-		// [1] IPA_IP_V4_ROUTING_INIT (7): addr=p, size=0, sram=KV4Rt
-		Wr32(c + 16, p);
-		Wr32(c + 20, KV4Rt << 12);
-		// [2] IPA_IP_V6_ROUTING_INIT (8): addr=p, size=0, sram=KV6Rt
-		Wr32(c + 32, p);
-		Wr32(c + 36, KV6Rt << 16);
-		// [3] IPA_IP_V4_FILTER_INIT (3): addr=p, size=0, sram=KV4Flt
-		Wr32(c + 48, p);
-		Wr32(c + 52, KV4Flt << 12);
-		// [4] IPA_IP_V6_FILTER_INIT (4): addr=p, size=0, sram=KV6Flt
-		Wr32(c + 64, p);
-		Wr32(c + 68, KV6Flt << 16);
+		// [1] IPA_IP_V4_ROUTING_INIT (7): addr=p+0x000, size=60, sram=KV4Rt
+		Wr32(c + 16, p + 0x000u);
+		Wr32(c + 20, KRtSize | (KV4Rt << 12));
+		// [2] IPA_IP_V6_ROUTING_INIT (8): addr=p+0x000, size=60, sram=KV6Rt
+		Wr32(c + 32, p + 0x000u);
+		Wr32(c + 36, KRtSize | (KV6Rt << 16));
+		// [3] IPA_IP_V4_FILTER_INIT (3): addr=p+0x080, size=88, sram=KV4Flt
+		Wr32(c + 48, p + 0x080u);
+		Wr32(c + 52, KFltSize | (KV4Flt << 12));
+		// [4] IPA_IP_V6_FILTER_INIT (4): addr=p+0x080, size=88, sram=KV6Flt
+		Wr32(c + 64, p + 0x080u);
+		Wr32(c + 68, KFltSize | (KV6Flt << 16));
 		// [5] IPA_DMA_SHARED_MEM (19): zero KCompDecomp (0x510, 512B)
 		Wr32(c + 80, KCompDecompSz << 16);
 		Wr32(c + 84, z);
@@ -2586,7 +2599,7 @@ namespace IpaV26
 			KCmdDmaSharedMem, KCmdDmaSharedMem
 		};
 		for (TInt i = 0; i < 7; ++i)
-			PipePush(gCmdPipe, p + 0x100u + (TUint32)i * 16u, ops[i], KDescCmd | KDescEot);
+			PipePush(gCmdPipe, p + 0x100u + (TUint32)i * 16u, ops[i], KDescImme | ((i == 6) ? KDescEot : 0));
 		TUint32 target = gCmdPipe.iWriteOff;
 		Kern::Printf("[ipa26-bam] EP3 ringing doorbell target=0x%x cmd_dma=0x%08x zero_dma=0x%08x (7 cmds)",
 			(unsigned)target, (unsigned)p, (unsigned)z);
@@ -2865,6 +2878,34 @@ namespace IpaV26
 					(unsigned)Reg(gIpaBase, EpHdr(4)), (unsigned)Reg(gIpaBase, EpStatus(4)),
 					(unsigned)Reg(gIpaBase, EpHdr(5)), (unsigned)Reg(gIpaBase, EpHdrExt(5)),
 					(unsigned)Reg(gIpaBase, EpAggr(5)));
+				TUint32 ipaSmp = 0;
+				TInt ipaSmpR = Smp2p_InRaw(KSmemHostModem, "ipa", ipaSmp);
+				Kern::Printf("[ipa26-snap#%d] ep_ctrl[2,4,5]=%08x %08x %08x | shmem=%08x/%08x en_pipes=%08x ee0_irq=%08x | smp2p_ipa=(r=%d v=%08x)",
+					sSnSnap,
+					(unsigned)Reg(gIpaBase, EpCtrl(2)), (unsigned)Reg(gIpaBase, EpCtrl(4)), (unsigned)Reg(gIpaBase, EpCtrl(5)),
+					(unsigned)Reg(gIpaBase, 0x50), (unsigned)Reg(gIpaBase, 0x54),
+					(unsigned)Reg(gIpaBase, 0x5dc), (unsigned)Reg(gIpaBase, 0x1008),
+					ipaSmpR, (unsigned)ipaSmp);
+				Kern::Printf("[ipa26-snap#%d] uc_sram[0..5]=%08x %08x %08x %08x %08x %08x | tbl=[v4f:%08x v6f:%08x v4r:%08x v6r:%08x]",
+					sSnSnap,
+					(unsigned)Reg(gIpaBase, KOffSramFirst + 0x00), (unsigned)Reg(gIpaBase, KOffSramFirst + 0x04),
+					(unsigned)Reg(gIpaBase, KOffSramFirst + 0x08), (unsigned)Reg(gIpaBase, KOffSramFirst + 0x0c),
+					(unsigned)Reg(gIpaBase, KOffSramFirst + 0x10), (unsigned)Reg(gIpaBase, KOffSramFirst + 0x14),
+					(unsigned)Reg(gIpaBase, KOffSramFirst + KV4Flt), (unsigned)Reg(gIpaBase, KOffSramFirst + KV6Flt),
+					(unsigned)Reg(gIpaBase, KOffSramFirst + KV4Rt), (unsigned)Reg(gIpaBase, KOffSramFirst + KV6Rt));
+				}
+			}
+		// Answer modem SMP2P "ipa" clock query if present (matching sdm670_assp/qcom_ipa.cpp:950)
+		static TUint32 sIpaClkGen = ~0u;
+		TUint32 ipaReq = 0, ipaGen = Smp2p_Generation(KSmemHostModem);
+		if (ipaGen != sIpaClkGen && Smp2p_InRaw(KSmemHostModem, "ipa", ipaReq) == KErrNone)
+			{
+			TInt sr = Smp2p_Set(KSmemHostModem, "ipa", 2, 2, ipaGen);
+			if (sr == KErrNone) sr = Smp2p_Set(KSmemHostModem, "ipa", 1, 1, ipaGen);
+			if (sr == KErrNone)
+				{
+				sIpaClkGen = ipaGen;
+				Kern::Printf("[ipa26] answered SMP2P \"ipa\" clock query req=0x%x gen=%u", (unsigned)ipaReq, (unsigned)ipaGen);
 				}
 			}
 
@@ -2972,7 +3013,7 @@ namespace IpaV26
 		// NOTE: IPA_BAM_CNFG_BITS (0x7c) belongs to BAM MMIO (0x14784000), NOT IPA core (0x147c007c == EpCtrl(3))!
 		Reg(base, KOffCompCfg) = 0x11;			// enable IPA (bit0) + 2x fast clock (bit4)
 		__asm__ __volatile__("dmb sy" ::: "memory");
-		Reg(base, KOffBcr) = 0xffffffffu;
+		Reg(base, KOffBcr) = 0x001fff7fu;		// exact bb-kernel-sdm660 IPA_BCR_REG_VAL (ipa_utils.c:41)
 		// _ipa_init_sram_v2_6L() canaries from ipa.c:2296..2309
 		const TUint32 canaries[] = {
 			KV4Flt - 4, KV4Flt, KV6Flt - 4, KV6Flt, KV4Rt - 4, KV4Rt, KV6Rt,
@@ -2982,8 +3023,9 @@ namespace IpaV26
 			Reg(base, KOffSramFirst + canaries[i]) = KCanary;
 		__asm__ __volatile__("dmb sy" ::: "memory");
 		gHwUp = ETrue;
-		Kern::Printf("[ipa26] IPA v2.6L UP! ver=0x%08x bam_cnfg=0x%08x bcr=0x%08x (12 SRAM canaries written)",
-			(unsigned)verPre, (unsigned)Reg(base, KOffBamCnfg), (unsigned)Reg(base, KOffBcr));
+		TInt smr = Smem_Alloc(KSmemHostModem, 497, 0x2000);	// SMEM_IPA_FILTER_TABLE, matching sdm670_assp/qcom_ipa.cpp:981
+		Kern::Printf("[ipa26] IPA v2.6L UP! ver=0x%08x bam_cnfg=0x%08x bcr=0x%08x smem497=%d (12 SRAM canaries written)",
+			(unsigned)verPre, (unsigned)Reg(base, KOffBamCnfg), (unsigned)Reg(base, KOffBcr), smr);
 
 		// T4b-2: BAM v1.7 probe using exact bam_v1_7_reg_info offsets (rev=0x1000, num_pipes=0x1008)
 		NKern::ThreadEnterCS();

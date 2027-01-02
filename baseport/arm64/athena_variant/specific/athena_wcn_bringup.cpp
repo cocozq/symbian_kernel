@@ -1433,6 +1433,15 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 					}
 				Kern::Printf("[hub-relay] FWD WDA SET_DATA_FORMAT (0x20) Starlord: ul=7 dl=7 pkt=10 sz=8192");
 				QrtrSendRaw(ty, srcPort, dstNode, dstPort, sWdaBuf, (TInt)size);
+				// Also send QMI_WDA_SET_QMAP_SETTINGS_REQ_V01 (0x2b) matching KEY2 netmgrd (0x16ca10):
+				//   TLV 0x10 in_band_flow_control=1, TLV 0x11 ep_id={EMBEDDED=4, iface=1}
+				static const TUint8 kQmapSettings[22] = {
+					0x00, 0x32, 0x77, 0x2b, 0x00, 0x0f, 0x00,
+					0x10, 0x01, 0x00, 0x01,
+					0x11, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00
+				};
+				Kern::Printf("[hub-relay] TX WDA SET_QMAP_SETTINGS (0x2b) in_band_fc=1 ep=(4,1)");
+				QrtrSendRaw(ty, srcPort, dstNode, dstPort, kQmapSettings, sizeof(kQmapSettings));
 				return KErrNone;
 				}
 			}
@@ -1440,6 +1449,19 @@ TInt WcnQrtr_RelaySend(const TUint8* aPkt, TInt aLen)
 			{
 			TUint16 txn = (TUint16)aPkt[33] | ((TUint16)aPkt[34] << 8);
 			TUint16 msgId = (TUint16)aPkt[35] | ((TUint16)aPkt[36] << 8);
+			if (msgId == 0x00a2 && gQrtrChan > 0 && size == 29)
+				{
+				// Match live working KEY2 LOS q0_after.log: WDS BIND_MUX_DATA_PORT (0xa2) is 22B (body=15: TLV 0x10 + 0x11),
+				// WITHOUT TLV 0x13 (client_type=1 TETHERED).
+				static TUint8 sBindBuf[32];
+				memcpy(sBindBuf, aPkt + 32, 22);
+				sBindBuf[5] = 0x0f;
+				sBindBuf[6] = 0x00;
+				Kern::Printf("[hub-relay] FWD WDS BIND_MUX (0xa2) port=0x%x txn=%u -> 22B (strip TLV 0x13 client_type)",
+					(unsigned)srcPort, (unsigned)txn);
+				QrtrSendRaw(ty, srcPort, dstNode, dstPort, sBindBuf, 22);
+				return KErrNone;
+				}
 			if (msgId == 0x004d && gQrtrChan > 0 && size == 11)
 				{
 				static TUint8 sFamBuf[32];
